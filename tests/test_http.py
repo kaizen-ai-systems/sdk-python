@@ -170,7 +170,8 @@ def test_http_client_handles_non_json_4xx_body_without_clobbering_data():
     "definition_superseded", "definition_not_found", None,
 ])
 def test_akuma_metric_codes_stay_in_error_data(code):
-    status = 503 if code is None else (404 if code in {"token_not_found", "version_not_found", "definition_not_found"} else 409)
+    not_found = {"token_not_found", "version_not_found", "definition_not_found"}
+    status = 503 if code is None else (404 if code in not_found else 409)
     body = {"error": "fixed text", "request_id": "req"}
     if code is not None:
         body["code"] = code

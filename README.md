@@ -4,49 +4,69 @@ Official Python SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
-```bash
-pip install kaizen-sdk
+`kaizen-sdk` is not yet published to PyPI, so `pip install kaizen-sdk` does not
+work today. Install it from source instead, from a checkout of the public
+[`kaizen-ai-systems/sdk-python`](https://github.com/kaizen-ai-systems/sdk-python)
+repository (Python 3.9+):
 
-# With pandas support
-pip install kaizen-sdk[pandas]
+```bash
+git clone https://github.com/kaizen-ai-systems/sdk-python.git
+pip install ./sdk-python
+
+# With pandas support (for to_dataframe)
+pip install "./sdk-python[pandas]"
 ```
+
+The package installs as `kaizen-sdk` and imports as `kaizen`.
 
 ## Quick Start
 
 ```python
-from kaizen import akuma, enzan, sozo, set_api_key
+import os
 
-set_api_key("your-api-key")
+from kaizen import KaizenClient
+
+kaizen = KaizenClient(api_key=os.environ["KAIZEN_API_KEY"])
 
 # Akuma: Natural Language → SQL
-response = akuma.query(
+response = kaizen.akuma.query(
     dialect="postgres",
     prompt="Top 10 customers by MRR last month",
-    mode="sql-and-results"
+    mode="sql-and-results",
+    source_id=os.environ["KAIZEN_SOURCE_ID"],  # a connected data source
 )
 print(response.sql)
 
-# Enzan: GPU Cost Summary
-summary = enzan.summary(window="24h", group_by=["project", "model"])
+# Enzan: cost summary
+summary = kaizen.enzan.summary(window="24h", group_by=["project", "model"])
 print(f"Total: ${summary.total.cost_usd:.2f}")
 
 # Sōzō: Synthetic Data
-data = sozo.generate(schema_name="saas_customers_v1", records=10000)
+data = kaizen.sozo.generate(schema_name="saas_customers_v1", records=1000, seed=42)
 df = data.to_dataframe()  # requires pandas
 ```
+
+The package also exposes module-level `akuma`, `enzan` and `sozo` clients bound
+to a default client that reads `KAIZEN_API_KEY` at import; reconfigure them
+with the package-level `set_api_key(...)` and `set_base_url(...)` functions. The
+examples below use an explicit `KaizenClient`.
 
 ## Akuma (NL→SQL)
 
 Persisted source APIs (`set_schema`, `list_sources`, `create_source`, `sync_source`, `delete_source`) require a dashboard-created DB-backed API key. Demo keys remain schema-less.
 
 ```python
-from kaizen import akuma, Guardrails
+from kaizen import Guardrails, KaizenClient
+
+kaizen = KaizenClient()  # reads KAIZEN_API_KEY
+akuma = kaizen.akuma
 
 # Generate SQL from natural language
 response = akuma.query(
     dialect="postgres",  # postgres, mysql, snowflake, bigquery
     prompt="Show revenue by month for 2024",
     mode="sql-and-results",  # sql-only, sql-and-results, explain
+    source_id="src_123",  # sql-and-results executes on a connected source
     guardrails=Guardrails(
         read_only=True,
         allow_tables=["orders", "customers"],
@@ -90,22 +110,144 @@ response = akuma.query(
 )
 
 # Manage persisted sources (Postgres/MySQL live sync)
-akuma.create_source(
+created = akuma.create_source(
     name="Warehouse",
     dialect="postgres",
     connection_string="postgres://user:password@db.example.com:5432/app",
     target_schemas=["public"],
 )
+if not created.source_id:
+    raise RuntimeError("create_source returned no source id")
 
-sources = akuma.list_sources()
-akuma.sync_source(sources[0].id)
-akuma.delete_source(sources[0].id)
+for source in akuma.list_sources():
+    print(source.id, source.name, source.status)
+akuma.sync_source(created.source_id)
+
+# Delete only the source you created, by its returned id. Deleting a source
+# also removes its confirmed meanings, so never delete by list position.
+akuma.delete_source(created.source_id)
 ```
+
+`query` calls the legacy `POST /v1/akuma/query` endpoint. Use
+`query_interactive` (`POST /v1/akuma/queries/interactive`) for clarifications,
+provenance and Kai confirmed meanings, and branch on `status`:
+`completed`, `needs_clarification` (answer with `consume_clarification`),
+`rejected`, or `abstained`. Treat any other status as not completed.
+
+### Kai v1: confirmed meanings (PostgreSQL)
+
+Kai lets a source owner confirm what a coded column means by naming the lookup
+table that decodes it. The routes are off unless the Kaizen API has confirmed
+meanings enabled (otherwise they return 404) and require a dashboard-created
+DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
+100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
+lookup table in the checked scope counts (the whole table when no scope is
+given), including rows with a null code or label.
+
+```python
+import uuid
+
+from kaizen import AkumaCheckConfirmedDecodeRequest, AkumaConfirmConfirmedDecodeRequest
+
+source_id = "your-source-uuid"
+
+# 1. Check the decode against live data (read-only; nothing is confirmed yet).
+check = akuma.check_confirmed_decode(source_id, AkumaCheckConfirmedDecodeRequest(
+    source_schema="public", source_table="orders", source_column="status_code",
+    lookup_schema="public", lookup_table="order_statuses",
+    code_column="code", label_column="label",
+))
+if check.verdict != "DataCompatible":
+    print(check.verdict, check.reason, check.failed_check)  # nothing was staged
+else:
+    # The SDK validates these on every DataCompatible verdict.
+    assert check.preview and check.verification_id
+    assert check.expected_active_version is not None  # 0 when nothing was active
+
+    # 2. Show the source owner the preview AND every warning. DataCompatible is
+    #    not approval: warnings can report competing meanings for this column.
+    print(check.preview.code_to_meaning)
+    for warning in check.warnings or []:
+        print(warning.code, warning.alternate_label_columns, warning.competing_scope_count)
+
+    # 3. Confirm only on the owner's explicit sign-off after that review, within
+    #    15 minutes of the Check.
+    owner_approved = False  # set from the owner's decision, never from the verdict
+    if owner_approved:
+        # Generate ONE key for this approved confirmation, before the first
+        # attempt. Every retry resends this same key with the identical
+        # request; a new confirmation gets a fresh key.
+        idempotency_key = str(uuid.uuid4())
+        confirm_request = AkumaConfirmConfirmedDecodeRequest(
+            verification_id=check.verification_id,
+            expected_active_version=check.expected_active_version,
+        )
+        confirmed = akuma.confirm_confirmed_decode(
+            source_id, confirm_request, idempotency_key=idempotency_key,
+        )
+        decode = confirmed.confirmed_decode
+        print(decode.id, decode.version)
+
+# 4. Interactive sql-and-results answers can now use confirmed meanings.
+answer = akuma.query_interactive(
+    dialect="postgres", prompt="Orders by status last month",
+    mode="sql-and-results", source_id=source_id,
+)
+if answer.status == "completed" and answer.result:
+    print(answer.result.rows, answer.confirmed_semantics)
+elif answer.status == "abstained":
+    print("No answer:", answer.drifted_semantics)
+
+# List the source's active and drifted confirmed meanings.
+listing = akuma.list_confirmed_decodes(source_id)
+for active in listing.active:
+    print(active.id, active.version, active.target.source_column)
+for drift in listing.drifted:
+    print(drift.id, drift.reason)
+```
+
+`DataCompatible` means the lookup table fits the live data; it does not mean
+the meaning is the right one. Its `warnings` can name other label columns that
+also decode the column and count competing scopes (`rival_scan_passing`), or
+report that the competing-meaning scan did not finish (`rival_scan_incomplete`,
+`rival_scan_policy_skipped`). Show the owner the preview and every warning, and
+call `confirm_confirmed_decode` only on their explicit approval.
+
+Generate one `idempotency_key` per approved confirmation, before the first
+attempt. Reuse the same key and an identical request body on every retry of
+that confirmation (a same-key, same-body replay returns the original
+confirmation with `replayed` set); generate a fresh key for each new
+confirmation.
+
+To revoke, target one decode the owner selected. Revocation ends that version
+and scrubs its stored values; to use the meaning again, run Check and Confirm
+again.
+
+```python
+from kaizen import AkumaRevokeConfirmedDecodeRequest
+
+decode_id_to_revoke = "decode-id-the-owner-selected"
+
+current = akuma.list_confirmed_decodes(source_id)
+selected = next((d for d in current.active if d.id == decode_id_to_revoke), None)
+if selected:
+    akuma.revoke_confirmed_decode(
+        source_id, selected.id,
+        AkumaRevokeConfirmedDecodeRequest(expected_active_version=selected.version),
+    )
+```
+
+Route errors are raised as `KaizenError`; read the server's code with
+`error.data.get("code")` (for example `verification_expired` or
+`version_conflict`), not from the error's own `code`. Some errors carry no
+server code, so `get` returns `None` for them.
 
 ## Enzan (GPU Cost)
 
 ```python
-from kaizen import enzan, EnzanCreateAlertRequest, EnzanResource
+from kaizen import EnzanCreateAlertRequest, EnzanResource, KaizenClient
+
+enzan = KaizenClient().enzan
 
 # Get cost summary
 summary = enzan.summary(
@@ -118,12 +260,12 @@ for row in summary.rows:
     print(f"  {row.project}: ${row.cost_usd:.2f}")
 
 by_model = enzan.costs_by_model(window="30d")
-for row in by_model.rows:
-    print(row.model, row.cost_usd, [c.category for c in (row.categories or [])])
+for model_row in by_model.rows:
+    print(model_row.model, model_row.cost_usd, [c.category for c in (model_row.categories or [])])
 
 model_pricing = enzan.list_model_pricing()
-for row in model_pricing:
-    print(row.provider, row.model, row.input_cost_per_1k_tokens_usd, row.output_cost_per_1k_tokens_usd)
+for price in model_pricing:
+    print(price.provider, price.model, price.input_cost_per_1k_tokens_usd, price.output_cost_per_1k_tokens_usd)
 
 # Get burn rate
 burn = enzan.burn()
@@ -155,10 +297,36 @@ enzan.create_alert(EnzanCreateAlertRequest(
 ))
 ```
 
+### Live GPU offer search
+
+`search_pricing` calls `POST /v1/enzan/pricing/search` and returns active live
+GPU offers ranked deterministically by the server. Rates and cluster sizes are
+per buyable instance; a `gpu_type` ending in `-<count>x` is GPUs per instance.
+
+```python
+from kaizen import EnzanPricingSearchRequest
+
+search = enzan.search_pricing(EnzanPricingSearchRequest(
+    gpu_types=["h100"],         # a family matches every h100 shape
+    min_cluster_size=2,          # buyable instances, not GPUs
+    max_hourly_rate=40.0,        # USD per instance-hour
+    ranking_mode="cheapest",     # cheapest | cheapest_under_anchor | best_training_fit | best_alternative
+    limit=10,                    # 1-100; omitted means 20
+))
+print(search.freshness, search.source_mix)
+for offer in search.results:
+    print(offer.provider, offer.gpu_type, offer.hourly_rate_usd, offer.freshness, offer.reasons)
+```
+
+`cheapest_under_anchor` requires `anchor_rate_usd`, and `best_training_fit`
+returns only training-ready offers.
+
 ## Sōzō (Synthetic Data)
 
 ```python
-from kaizen import sozo
+from kaizen import KaizenClient
+
+sozo = KaizenClient().sozo
 
 # Generate with predefined schema
 data = sozo.generate(schema_name="saas_customers_v1", records=10000)
@@ -170,13 +338,14 @@ data = sozo.generate(
         "user_id": "uuid4",
         "email": "email",
         "name": "name",
+        "company": "company",
         "plan": "choice:free,starter,pro,enterprise",
         "mrr": "float:0-500",
         "joined_at": "datetime:past-2y",
         "churned": "boolean:0.18"
     },
     correlations={"plan:mrr": "positive", "churned:mrr": "negative"},
-    seed=42  # For reproducibility
+    seed=42  # reproducible; seed=0 is also an explicit seed
 )
 
 # Access data
@@ -205,6 +374,15 @@ for s in schemas:
 
 Use `sozo.list_schemas()` to inspect the full column definitions programmatically.
 
+### Seeds
+
+Pass `seed` to make a generation reproducible: the same seed, schema, records
+and correlations return the same columns and rows. An explicit `seed=0` is a
+seed like any other. When `seed` is omitted (`None`), the server draws a fresh
+`crypto/rand` seed on each request, so unseeded output is not reproducible.
+Datetime values are relative to the request time, so a seeded datetime repeats
+as the same offset into its window, not the same instant.
+
 ### Schema DSL
 
 | Type | Example | Description |
@@ -212,11 +390,16 @@ Use `sozo.list_schemas()` to inspect the full column definitions programmaticall
 | `uuid4` | `"uuid4"` | UUID v4 |
 | `email` | `"email"` | Random email |
 | `name` | `"name"` | Person name |
-| `choice` | `"choice:a,b,c"` | Random choice |
+| `company` | `"company"` | Company name |
+| `choice` | `"choice:a,b,c"` or `"choice:a,b,c:0.5,0.3,0.2"` | Random choice, optionally weighted (one weight per value) |
 | `float` | `"float:0-500"` | Float range |
-| `int` | `"int:1-100"` | Integer range |
-| `boolean` | `"boolean:0.18"` | With probability |
-| `datetime` | `"datetime:past-2y"` | Datetime range |
+| `int` | `"int:1-100"`, `"int:-10--1"` | Integer range (signed 64-bit bounds) |
+| `boolean` | `"boolean:0.18"` | `true` with the given probability |
+| `datetime` | `"datetime:past-2y"` | Within the past `N` days (`d`), 30-day months (`m`) or 365-day years (`y`) |
+| `string` | `"string:10"` | Random string of length 0–4,096 |
+
+The server enforces request limits (1–100,000 records, at most 256 columns and
+64 correlations); invalid specs return HTTP 400. See `/docs` for the full list.
 
 ## Configuration
 
@@ -246,15 +429,15 @@ from kaizen import (
 )
 
 try:
-    response = akuma.query(...)
+    response = kaizen.akuma.query(dialect="postgres", prompt="Top 10 customers by MRR")
 except KaizenAuthError:
     print("Invalid API key")
 except KaizenRateLimitError as e:
     print(f"Rate limited. Retry after {e.retry_after}s")
 except KaizenValidationError as e:
-    print(f"Validation error: {e.message} (field: {e.field})")
+    print(f"Validation error: {e} (field: {e.field})")
 except KaizenError as e:
-    print(f"API error: {e} (status: {e.status})")
+    print(f"API error: {e} (status: {e.status}, code: {e.data.get('code')})")
 ```
 
 ## License

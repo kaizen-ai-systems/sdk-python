@@ -140,8 +140,14 @@ class AkumaInteractiveQueryResponse:
     """Response from the interactive Akuma query protocol.
 
     Either `result` (completed/rejected) or `clarification` (needs_clarification)
-    is set; future statuses pass through `raw_response` only. `provenance` is
-    present only on completed results that carry executed SQL.
+    is set; `abstained` carries no clarification and no answer-bearing result:
+    its only `result` is an oversized clarification replay's warning-only
+    placeholder (an empty `sql` plus non-empty `warnings`). Future statuses pass
+    through `raw_response` only. `provenance` is present only on completed results that
+    carry executed SQL. `confirmed_semantics` and `drifted_semantics` are set,
+    possibly empty, on completed, rejected and abstained envelopes executed
+    while confirmed lookup decodes were enabled, and None when the server omits
+    them.
     """
 
     status: str
@@ -150,6 +156,8 @@ class AkumaInteractiveQueryResponse:
     provenance: AkumaProvenance | None = None
     raw_response: dict[str, Any] | None = None
     metric: AkumaMetric | None = None
+    confirmed_semantics: list[AkumaConfirmedSemantic] | None = None
+    drifted_semantics: list[AkumaConfirmedDecodeDrift] | None = None
 
 
 @dataclass
@@ -387,6 +395,212 @@ class AkumaForgetMetricDefinitionResponse:
 
 @dataclass
 class AkumaMetricCodeError:
+    """Code stays in transport error.data, never in the transport error's code."""
+
+    error: str
+    code: str
+    request_id: str
+
+
+@dataclass
+class AkumaConfirmedSemantic:
+    """A confirmed decode the final executed SQL was proven to apply (value-free)."""
+
+    id: str
+    version: int
+    source_schema: str
+    source_table: str
+    source_column: str
+    proof_kind: str
+    confirmed_by: str
+    confirmed_at: str
+    promotion_record_digest: str
+
+
+@dataclass
+class AkumaConfirmedDecodeColumn:
+    source_schema: str
+    source_table: str
+    source_column: str
+
+
+@dataclass
+class AkumaConfirmedDecodeDrift:
+    """A confirmed decode that was not used, with a fixed value-free reason.
+
+    `version` and `target` are set only once the stored row authenticated them.
+    """
+
+    reason: str
+    id: str | None = None
+    version: int | None = None
+    target: AkumaConfirmedDecodeColumn | None = None
+
+
+@dataclass
+class AkumaConfirmedDecodeTarget:
+    source_schema: str
+    source_table: str
+    source_column: str
+    lookup_schema: str
+    lookup_table: str
+    code_column: str
+    label_column: str
+    scope_column: str | None = None
+
+
+@dataclass
+class AkumaConfirmedDecodeSelection:
+    """The owner's confirmed meanings; `category_or_scope` is None when scopeless."""
+
+    category_or_scope: str | None
+    code_to_meaning: dict[str, str]
+
+
+@dataclass
+class AkumaConfirmedDecodeDigests:
+    evidence_digest: str
+    proposal_digest: str
+    verification_digest: str
+    object_schema_fingerprint: str
+    target_binding_digest: str
+    promotion_record_digest: str | None = None
+    lookup_data_sha256: str | None = None
+
+
+@dataclass
+class AkumaConfirmedDecodeCheck:
+    name: str
+    outcome: str
+    reason: str
+    truncated: bool
+
+
+@dataclass
+class AkumaConfirmedDecodeWarning:
+    code: str
+    alternate_label_columns: list[str] | None = None
+    competing_scope_count: int | None = None
+
+
+@dataclass
+class AkumaCheckConfirmedDecodeRequest:
+    """Names a source column and the lookup table that decodes it."""
+
+    source_schema: str
+    source_table: str
+    source_column: str
+    lookup_schema: str
+    lookup_table: str
+    code_column: str
+    label_column: str
+    scope_column: str | None = None
+    category_or_scope: str | None = None
+    guardrails: Guardrails | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sourceSchema": self.source_schema,
+            "sourceTable": self.source_table,
+            "sourceColumn": self.source_column,
+            "lookupSchema": self.lookup_schema,
+            "lookupTable": self.lookup_table,
+            "codeColumn": self.code_column,
+            "labelColumn": self.label_column,
+        }
+        if self.scope_column is not None:
+            payload["scopeColumn"] = self.scope_column
+        if self.category_or_scope is not None:
+            payload["categoryOrScope"] = self.category_or_scope
+        if self.guardrails is not None:
+            payload["guardrails"] = self.guardrails.to_dict()
+        return payload
+
+
+@dataclass
+class AkumaCheckConfirmedDecodeResponse:
+    """A Check verdict; only `DataCompatible` sets `verification_id` and `preview`.
+
+    `Contradicted` and `Inconclusive` set `reason`, `failed_check` and, when the
+    named columns resolved, `target`. A verdict this SDK version does not know
+    sets only `checks` and any present `warnings`; handle it generically.
+    """
+
+    verdict: str
+    checks: list[AkumaConfirmedDecodeCheck]
+    verification_id: str | None = None
+    expires_at: str | None = None
+    expected_active_version: int | None = None
+    target: AkumaConfirmedDecodeTarget | None = None
+    preview: AkumaConfirmedDecodeSelection | None = None
+    warnings: list[AkumaConfirmedDecodeWarning] | None = None
+    digests: AkumaConfirmedDecodeDigests | None = None
+    reason: str | None = None
+    failed_check: str | None = None
+
+
+@dataclass
+class AkumaConfirmConfirmedDecodeRequest:
+    """`expected_active_version` is the Check's (0 when the column had none)."""
+
+    verification_id: str
+    expected_active_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verificationId": self.verification_id,
+            "expectedActiveVersion": self.expected_active_version,
+        }
+
+
+@dataclass
+class AkumaRevokeConfirmedDecodeRequest:
+    expected_active_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"expectedActiveVersion": self.expected_active_version}
+
+
+@dataclass
+class AkumaConfirmedDecodeSummary:
+    """Value-free record of one version; `replayed` marks a same-key Confirm replay."""
+
+    id: str
+    source_id: str
+    version: int
+    superseded_version: int | None
+    state: str
+    replayed: bool
+    target: AkumaConfirmedDecodeColumn
+    confirmed_at: str
+    digests: AkumaConfirmedDecodeDigests
+    ended_at: str | None = None
+    end_reason: str | None = None
+
+
+@dataclass
+class AkumaConfirmedDecodeMutationResponse:
+    confirmed_decode: AkumaConfirmedDecodeSummary
+
+
+@dataclass
+class AkumaActiveConfirmedDecode:
+    id: str
+    version: int
+    confirmed_at: str
+    target: AkumaConfirmedDecodeTarget
+    selection: AkumaConfirmedDecodeSelection
+    digests: AkumaConfirmedDecodeDigests
+
+
+@dataclass
+class AkumaListConfirmedDecodesResponse:
+    active: list[AkumaActiveConfirmedDecode]
+    drifted: list[AkumaConfirmedDecodeDrift]
+
+
+@dataclass
+class AkumaConfirmedDecodeCodeError:
     """Code stays in transport error.data, never in the transport error's code."""
 
     error: str

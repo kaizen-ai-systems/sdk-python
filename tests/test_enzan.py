@@ -90,7 +90,9 @@ def test_enzan_optimize_maps_recommendations():
                     {
                         "type": "self_host_breakeven",
                         "title": "Self-host gpt-4.1 on h100",
-                        "description": "API spend on gpt-4.1 is ~$3200.00/mo; a h100 GPU costs ~$1452.70/mo",
+                        "description": (
+                            "API spend on gpt-4.1 is ~$3200.00/mo; a h100 GPU costs ~$1452.70/mo"
+                        ),
                         "estimatedSavings": 1800.0,
                         "confidence": 0.5,
                         "suggestion": "Deploy gpt-4.1 on a aws/h100 instance",
@@ -101,7 +103,9 @@ def test_enzan_optimize_maps_recommendations():
                         "description": "80% of queries are simple lookups.",
                         "estimatedSavings": 1400.0,
                         "confidence": 0.8,
-                        "suggestion": "Route simple prompts to openai/gpt-4o-mini to save ~$1400.00",
+                        "suggestion": (
+                            "Route simple prompts to openai/gpt-4o-mini to save ~$1400.00"
+                        ),
                     },
                 ],
             }
@@ -1307,7 +1311,9 @@ def test_enzan_upsert_pricing_offer_rejects_nan_and_inf_rate_values():
             )
         )
 
-    with pytest.raises(ValueError, match="llm.input_cost_per_1k_tokens_usd must be a finite number"):
+    with pytest.raises(
+        ValueError, match="llm.input_cost_per_1k_tokens_usd must be a finite number"
+    ):
         client.upsert_pricing_offer(
             llm=EnzanLLMOfferUpsertPayload(
                 provider="p",

@@ -7,12 +7,27 @@ from .._types import QueryMode, SQLDialect
 from ..errors import KaizenError
 from ..http import HttpClient
 from ..models import (
+    AkumaActiveConfirmedDecode,
+    AkumaCheckConfirmedDecodeRequest,
+    AkumaCheckConfirmedDecodeResponse,
     AkumaClarification,
     AkumaClarificationOption,
+    AkumaConfirmConfirmedDecodeRequest,
+    AkumaConfirmedDecodeCheck,
+    AkumaConfirmedDecodeColumn,
+    AkumaConfirmedDecodeDigests,
+    AkumaConfirmedDecodeDrift,
+    AkumaConfirmedDecodeMutationResponse,
+    AkumaConfirmedDecodeSelection,
+    AkumaConfirmedDecodeSummary,
+    AkumaConfirmedDecodeTarget,
+    AkumaConfirmedDecodeWarning,
+    AkumaConfirmedSemantic,
     AkumaCreateMetricDefinitionResponse,
     AkumaExplainResponse,
     AkumaForgetMetricDefinitionResponse,
     AkumaInteractiveQueryResponse,
+    AkumaListConfirmedDecodesResponse,
     AkumaListMetricDefinitionsResponse,
     AkumaMetric,
     AkumaMetricActive,
@@ -33,6 +48,7 @@ from ..models import (
     AkumaProvenanceProjection,
     AkumaProvenanceWarning,
     AkumaQueryResponse,
+    AkumaRevokeConfirmedDecodeRequest,
     AkumaSchemaResponse,
     AkumaSource,
     AkumaSourceMutationResponse,
@@ -155,7 +171,13 @@ class AkumaClient:
             )
         has_query_result = "result" in result
         query_result = result.get("result")
-        if has_query_result and not isinstance(query_result, dict):
+        # A present-but-null result is malformed, except on abstained, which
+        # withholds the answer.
+        if (
+            has_query_result
+            and not isinstance(query_result, dict)
+            and not (status == "abstained" and query_result is None)
+        ):
             raise KaizenError(
                 "interactive query response result must be an object",
                 code="INVALID_RESPONSE",
@@ -236,9 +258,48 @@ class AkumaClient:
                     )
                 parsed_provenance = self._parse_provenance(provenance_payload)
 
+        # Kai v1 confirmed-decode arrays are defined only for completed,
+        # rejected and abstained; like provenance, any other status keeps
+        # them on `raw_response` alone. A present array is typed strictly.
+        parsed_confirmed: list[AkumaConfirmedSemantic] | None = None
+        parsed_drifted: list[AkumaConfirmedDecodeDrift] | None = None
+        if status in {"completed", "rejected", "abstained"}:
+            try:
+                if result.get("confirmedSemantics") is not None:
+                    parsed_confirmed = [
+                        _parse_confirmed_semantic(item)
+                        for item in _confirmed_entries(result, "confirmedSemantics")
+                    ]
+                if result.get("driftedSemantics") is not None:
+                    parsed_drifted = [
+                        _parse_confirmed_decode_drift(item)
+                        for item in _confirmed_entries(result, "driftedSemantics")
+                    ]
+            except (TypeError, ValueError) as error:
+                raise KaizenError(
+                    f"interactive query response {error}",
+                    code="INVALID_RESPONSE",
+                    data=result,
+                ) from error
+        # The server attaches confirmed claims only to completed executions.
+        if status == "rejected" and parsed_confirmed:
+            raise KaizenError(
+                "interactive query rejected response must not include confirmedSemantics",
+                code="INVALID_RESPONSE",
+                data=result,
+            )
+        if status == "abstained":
+            abstained_problem = _abstained_envelope_problem(result, parsed_confirmed)
+            if abstained_problem is not None:
+                raise KaizenError(
+                    f"interactive query abstained response {abstained_problem}",
+                    code="INVALID_RESPONSE",
+                    data=result,
+                )
+
         parsed_metric = None
         if (
-            status in {"completed", "rejected", "needs_clarification"}
+            status in {"completed", "rejected", "needs_clarification", "abstained"}
             and result.get("metric") is not None
         ):
             try:
@@ -253,6 +314,8 @@ class AkumaClient:
             provenance=parsed_provenance,
             raw_response=result,
             metric=parsed_metric,
+            confirmed_semantics=parsed_confirmed,
+            drifted_semantics=parsed_drifted,
         )
 
     @staticmethod
@@ -502,6 +565,77 @@ class AkumaClient:
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise _metric_response_error(result) from error
 
+    def check_confirmed_decode(
+        self, source_id: str, request: AkumaCheckConfirmedDecodeRequest
+    ) -> AkumaCheckConfirmedDecodeResponse:
+        """Verify a lookup-table decode of a source column (default-off).
+
+        Branch on `verdict`: only `DataCompatible` returns a `verification_id`.
+        """
+        path = _confirmed_decodes_path(source_id, "/check")
+        if request is None:
+            raise KaizenError("check request is required", code="INVALID_REQUEST")
+        result = self._http.post(path, request.to_dict())
+        try:
+            return _parse_check_confirmed_decode(result)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise _confirmed_decode_response_error(result) from error
+
+    def confirm_confirmed_decode(
+        self,
+        source_id: str,
+        request: AkumaConfirmConfirmedDecodeRequest,
+        idempotency_key: str,
+    ) -> AkumaConfirmedDecodeMutationResponse:
+        """Confirm a DataCompatible Check.
+
+        `idempotency_key` is required and sent as the Idempotency-Key header. A
+        new confirmation is HTTP 201; a same-key, same-body retry replays it
+        (HTTP 200, `replayed` true).
+        """
+        path = _confirmed_decodes_path(source_id, "/confirm")
+        if request is None:
+            raise KaizenError("confirm request is required", code="INVALID_REQUEST")
+        if not isinstance(request.verification_id, str) or not request.verification_id.strip():
+            raise KaizenError("verification_id is required", code="INVALID_REQUEST")
+        _require_request_version(request.expected_active_version)
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise KaizenError("idempotency_key is required", code="INVALID_REQUEST")
+        result = self._http.request(
+            "POST", path, request.to_dict(),
+            extra_headers={"Idempotency-Key": idempotency_key},
+        )
+        return _parse_confirmed_decode_mutation(result)
+
+    def revoke_confirmed_decode(
+        self,
+        source_id: str,
+        decode_id: str,
+        request: AkumaRevokeConfirmedDecodeRequest,
+    ) -> AkumaConfirmedDecodeMutationResponse:
+        """Revoke the active decode `decode_id` while it is still the expected version."""
+        if not isinstance(decode_id, str) or not decode_id.strip():
+            raise KaizenError("decode_id is required", code="INVALID_REQUEST")
+        path = _confirmed_decodes_path(source_id, "/" + quote(decode_id, safe="") + "/revoke")
+        if request is None:
+            raise KaizenError("revoke request is required", code="INVALID_REQUEST")
+        _require_request_version(request.expected_active_version)
+        result = self._http.post(path, request.to_dict())
+        return _parse_confirmed_decode_mutation(result)
+
+    def list_confirmed_decodes(self, source_id: str) -> AkumaListConfirmedDecodesResponse:
+        """List a source's active decodes (with the owner's meanings) and drifted ones."""
+        result = self._http.get(_confirmed_decodes_path(source_id, ""))
+        try:
+            return AkumaListConfirmedDecodesResponse(
+                active=[_parse_active_confirmed_decode(item)
+                        for item in _confirmed_entries(result, "active")],
+                drifted=[_parse_confirmed_decode_drift(item)
+                         for item in _confirmed_entries(result, "drifted")],
+            )
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise _confirmed_decode_response_error(result) from error
+
     def explain(self, sql: str) -> AkumaExplainResponse:
         result = self._http.post("/v1/akuma/explain", {"sql": sql})
         return AkumaExplainResponse(
@@ -723,4 +857,310 @@ def _parse_metric(payload: dict[str, Any]) -> AkumaMetric:
         computed_at=payload.get("computedAt"), status=payload.get("status"),
         active_at_completion=parsed_active,
         checked_at=payload.get("checkedAt"), canonical_prompt=payload.get("canonicalPrompt"),
+    )
+
+
+def _confirmed_decodes_path(source_id: str, suffix: str) -> str:
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise KaizenError("source_id is required", code="INVALID_REQUEST")
+    return "/v1/akuma/sources/" + quote(source_id, safe="") + "/confirmed-decodes" + suffix
+
+
+def _confirmed_decode_response_error(raw: Any) -> KaizenError:
+    return KaizenError(
+        "confirmed decode response malformed", code="INVALID_RESPONSE",
+        data=raw if isinstance(raw, dict) else {"response": raw},
+    )
+
+
+def _confirmed_entries(
+    payload: Any, key: str, *, optional: bool = False
+) -> list[dict[str, Any]]:
+    """A present array of objects; absent or null is empty only when optional."""
+    if not isinstance(payload, dict):
+        raise TypeError("response must be an object")
+    value = payload.get(key)
+    if value is None and optional:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be an array")
+    if not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"{key} entries must be objects")
+    return value
+
+
+def _cd_text(payload: dict[str, Any], key: str, *, required: bool = False) -> str:
+    """A string field; absent or null is "" unless required (non-empty)."""
+    value = payload.get(key)
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    if required and not value.strip():
+        raise ValueError(f"{key} must be a non-empty string")
+    return value
+
+
+def _cd_optional_text(payload: dict[str, Any], key: str) -> str | None:
+    value = payload.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _cd_optional_int(
+    payload: dict[str, Any], key: str, *, minimum: int = 1
+) -> int | None:
+    """An integer field (never a bool) of at least `minimum`; absent or null is None."""
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _cd_int(payload: dict[str, Any], key: str, *, minimum: int = 1) -> int:
+    """A required integer field (never a bool) of at least `minimum`."""
+    value = _cd_optional_int(payload, key, minimum=minimum)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _cd_object(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
+    value = payload.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object")
+    return value
+
+
+def _cd_required_object(payload: dict[str, Any], key: str) -> dict[str, Any]:
+    value = _cd_object(payload, key)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _require_request_version(value: Any) -> None:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise KaizenError("expected_active_version must be an integer", code="INVALID_REQUEST")
+
+
+def _abstained_envelope_problem(
+    envelope: dict[str, Any], confirmed: list[AkumaConfirmedSemantic] | None
+) -> str | None:
+    """Why an abstained envelope is malformed, or None.
+
+    abstained withholds the answer: no confirmed claim, no clarification or
+    provenance member (not even null), and no result beyond an absent or null
+    one or exactly the oversized-replay placeholder: the keys `sql` (the empty
+    string) and `warnings` (a non-empty list of non-blank strings), nothing
+    else.
+    """
+    if confirmed:
+        return "must not include confirmedSemantics"
+    for key in ("clarification", "provenance"):
+        if key in envelope:
+            return f"must not include {key}"
+    query_result = envelope.get("result")
+    if query_result is None:
+        return None
+    if not isinstance(query_result, dict):
+        return "result must be an object"
+    if set(query_result) != {"sql", "warnings"} or query_result["sql"] != "":
+        return "must not include an answer"
+    warnings = query_result["warnings"]
+    if (
+        not isinstance(warnings, list)
+        or not warnings
+        or not all(isinstance(item, str) and item.strip() for item in warnings)
+    ):
+        return "result must be the warning-only oversized-replay placeholder"
+    return None
+
+
+def _parse_confirmed_semantic(payload: dict[str, Any]) -> AkumaConfirmedSemantic:
+    return AkumaConfirmedSemantic(
+        id=_cd_text(payload, "id", required=True), version=_cd_int(payload, "version"),
+        source_schema=_cd_text(payload, "sourceSchema", required=True),
+        source_table=_cd_text(payload, "sourceTable", required=True),
+        source_column=_cd_text(payload, "sourceColumn", required=True),
+        proof_kind=_cd_text(payload, "proofKind", required=True),
+        confirmed_by=_cd_text(payload, "confirmedBy", required=True),
+        confirmed_at=_cd_text(payload, "confirmedAt", required=True),
+        promotion_record_digest=_cd_text(payload, "promotionRecordDigest", required=True),
+    )
+
+
+def _parse_confirmed_decode_column(payload: dict[str, Any]) -> AkumaConfirmedDecodeColumn:
+    return AkumaConfirmedDecodeColumn(
+        source_schema=_cd_text(payload, "sourceSchema", required=True),
+        source_table=_cd_text(payload, "sourceTable", required=True),
+        source_column=_cd_text(payload, "sourceColumn", required=True),
+    )
+
+
+def _parse_confirmed_decode_drift(payload: dict[str, Any]) -> AkumaConfirmedDecodeDrift:
+    decode_id = _cd_optional_text(payload, "id")
+    if decode_id is not None and not decode_id.strip():
+        raise ValueError("id must be a non-empty string")
+    target = _cd_object(payload, "target")
+    return AkumaConfirmedDecodeDrift(
+        reason=_cd_text(payload, "reason", required=True),
+        id=decode_id,
+        version=_cd_optional_int(payload, "version"),
+        target=_parse_confirmed_decode_column(target) if target is not None else None,
+    )
+
+
+def _parse_confirmed_decode_target(payload: dict[str, Any]) -> AkumaConfirmedDecodeTarget:
+    return AkumaConfirmedDecodeTarget(
+        source_schema=_cd_text(payload, "sourceSchema", required=True),
+        source_table=_cd_text(payload, "sourceTable", required=True),
+        source_column=_cd_text(payload, "sourceColumn", required=True),
+        lookup_schema=_cd_text(payload, "lookupSchema", required=True),
+        lookup_table=_cd_text(payload, "lookupTable", required=True),
+        code_column=_cd_text(payload, "codeColumn", required=True),
+        label_column=_cd_text(payload, "labelColumn", required=True),
+        scope_column=_cd_optional_text(payload, "scopeColumn"),
+    )
+
+
+def _parse_confirmed_decode_selection(payload: dict[str, Any]) -> AkumaConfirmedDecodeSelection:
+    # categoryOrScope is required on the wire: a string, or null when scopeless.
+    if "categoryOrScope" not in payload:
+        raise ValueError("categoryOrScope is required")
+    meanings = payload["codeToMeaning"]
+    if not isinstance(meanings, dict) or not all(
+        isinstance(code, str) and isinstance(label, str) for code, label in meanings.items()
+    ):
+        raise ValueError("codeToMeaning must map strings to strings")
+    return AkumaConfirmedDecodeSelection(
+        category_or_scope=_cd_optional_text(payload, "categoryOrScope"),
+        code_to_meaning=dict(meanings),
+    )
+
+
+def _parse_confirmed_decode_digests(payload: dict[str, Any]) -> AkumaConfirmedDecodeDigests:
+    return AkumaConfirmedDecodeDigests(
+        evidence_digest=_cd_text(payload, "evidenceDigest", required=True),
+        proposal_digest=_cd_text(payload, "proposalDigest", required=True),
+        verification_digest=_cd_text(payload, "verificationDigest", required=True),
+        object_schema_fingerprint=_cd_text(payload, "objectSchemaFingerprint", required=True),
+        target_binding_digest=_cd_text(payload, "targetBindingDigest", required=True),
+        promotion_record_digest=_cd_optional_text(payload, "promotionRecordDigest"),
+        lookup_data_sha256=_cd_optional_text(payload, "lookupDataSha256"),
+    )
+
+
+def _parse_confirmed_decode_check(payload: dict[str, Any]) -> AkumaConfirmedDecodeCheck:
+    truncated = payload.get("truncated")
+    if not isinstance(truncated, bool):
+        raise ValueError("truncated must be a boolean")
+    return AkumaConfirmedDecodeCheck(
+        name=_cd_text(payload, "name", required=True),
+        outcome=_cd_text(payload, "outcome", required=True),
+        reason=_cd_text(payload, "reason", required=True), truncated=truncated,
+    )
+
+
+def _parse_confirmed_decode_warning(payload: dict[str, Any]) -> AkumaConfirmedDecodeWarning:
+    # Optional members, when present, are never null: a list of strings and a
+    # count of at least 1.
+    columns = payload.get("alternateLabelColumns")
+    if "alternateLabelColumns" in payload and (
+        not isinstance(columns, list) or not all(isinstance(item, str) for item in columns)
+    ):
+        raise ValueError("alternateLabelColumns must be an array of strings")
+    return AkumaConfirmedDecodeWarning(
+        code=_cd_text(payload, "code", required=True),
+        alternate_label_columns=columns,
+        competing_scope_count=(
+            _cd_int(payload, "competingScopeCount") if "competingScopeCount" in payload else None
+        ),
+    )
+
+
+_REFUSED_VERDICTS = frozenset({"Contradicted", "Inconclusive"})
+
+
+def _parse_check_confirmed_decode(result: Any) -> AkumaCheckConfirmedDecodeResponse:
+    verdict = _cd_text(result, "verdict", required=True)
+    compatible = verdict == "DataCompatible"
+    refused = verdict in _REFUSED_VERDICTS
+    # Every present check and warning entry is complete, for any verdict;
+    # DataCompatible requires warnings and every known verdict checks.
+    checks = [
+        _parse_confirmed_decode_check(item)
+        for item in _confirmed_entries(result, "checks", optional=not (compatible or refused))
+    ]
+    warnings = None
+    if compatible or result.get("warnings") is not None:
+        warnings = [
+            _parse_confirmed_decode_warning(item)
+            for item in _confirmed_entries(result, "warnings")
+        ]
+    if refused:
+        # failedCheck is always present; "" when no named check failed. target
+        # is omitted when unresolved, but a present one (never null) is complete.
+        if not isinstance(result.get("failedCheck"), str):
+            raise ValueError("failedCheck must be a string")
+        return AkumaCheckConfirmedDecodeResponse(
+            verdict=verdict, checks=checks, warnings=warnings,
+            target=(
+                _parse_confirmed_decode_target(_cd_required_object(result, "target"))
+                if "target" in result else None
+            ),
+            reason=_cd_text(result, "reason", required=True),
+            failed_check=result["failedCheck"],
+        )
+    if not compatible:
+        # A verdict this SDK version does not know is never confirmable and
+        # carries only its checks and warnings; handle it generically.
+        return AkumaCheckConfirmedDecodeResponse(verdict=verdict, checks=checks, warnings=warnings)
+    return AkumaCheckConfirmedDecodeResponse(
+        verdict=verdict, checks=checks, warnings=warnings,
+        target=_parse_confirmed_decode_target(_cd_required_object(result, "target")),
+        verification_id=_cd_text(result, "verificationId", required=True),
+        expires_at=_cd_text(result, "expiresAt", required=True),
+        expected_active_version=_cd_int(result, "expectedActiveVersion", minimum=0),
+        preview=_parse_confirmed_decode_selection(_cd_required_object(result, "preview")),
+        digests=_parse_confirmed_decode_digests(_cd_required_object(result, "digests")),
+    )
+
+
+def _parse_confirmed_decode_mutation(result: Any) -> AkumaConfirmedDecodeMutationResponse:
+    try:
+        payload = _cd_required_object(result, "confirmedDecode")
+        # replayed and supersededVersion are required wire keys: an omitted one
+        # must not read as a fresh, non-superseding confirmation.
+        replayed = payload.get("replayed")
+        if not isinstance(replayed, bool):
+            raise ValueError("replayed must be a boolean")
+        if "supersededVersion" not in payload:
+            raise ValueError("supersededVersion is required")
+        return AkumaConfirmedDecodeMutationResponse(confirmed_decode=AkumaConfirmedDecodeSummary(
+            id=_cd_text(payload, "id", required=True),
+            source_id=_cd_text(payload, "sourceId", required=True),
+            version=_cd_int(payload, "version"),
+            superseded_version=_cd_optional_int(payload, "supersededVersion"),
+            state=_cd_text(payload, "state", required=True), replayed=replayed,
+            target=_parse_confirmed_decode_column(_cd_required_object(payload, "target")),
+            confirmed_at=_cd_text(payload, "confirmedAt", required=True),
+            digests=_parse_confirmed_decode_digests(_cd_required_object(payload, "digests")),
+            ended_at=_cd_optional_text(payload, "endedAt"),
+            end_reason=_cd_optional_text(payload, "endReason"),
+        ))
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise _confirmed_decode_response_error(result) from error
+
+
+def _parse_active_confirmed_decode(payload: dict[str, Any]) -> AkumaActiveConfirmedDecode:
+    return AkumaActiveConfirmedDecode(
+        id=_cd_text(payload, "id", required=True), version=_cd_int(payload, "version"),
+        confirmed_at=_cd_text(payload, "confirmedAt", required=True),
+        target=_parse_confirmed_decode_target(_cd_required_object(payload, "target")),
+        selection=_parse_confirmed_decode_selection(_cd_required_object(payload, "selection")),
+        digests=_parse_confirmed_decode_digests(_cd_required_object(payload, "digests")),
     )
