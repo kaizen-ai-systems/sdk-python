@@ -6,7 +6,7 @@ from typing import Any
 
 from .errors import KaizenError
 from .http import HttpClient
-from .services import AkumaClient, EnzanClient, SozoClient
+from .services import AkumaClient, AsyncAkumaClient, EnzanClient, SozoClient
 
 
 class KaizenClient:
@@ -21,6 +21,7 @@ class KaizenClient:
         resolved_key = api_key or os.environ.get("KAIZEN_API_KEY", "")
         self._http = HttpClient(base_url=base_url, api_key=resolved_key, timeout=timeout)
         self.akuma = AkumaClient(self._http)
+        self.async_akuma = AsyncAkumaClient(self.akuma)
         self.enzan = EnzanClient(self._http)
         self.sozo = SozoClient(self._http)
 

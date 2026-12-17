@@ -147,6 +147,28 @@ def test_http_client_returns_decoded_body_on_2xx():
     assert client.get("/x") == {"hello": "world"}
 
 
+@pytest.mark.parametrize(("status", "body"), [
+    (204, b""), (200, b'{"error":"not deleted"}'), (200, b""), (204, b" "),
+])
+def test_akuma_delete_tenant_policy_requires_empty_204(status, body):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        assert request.url.raw_path == b"/v1/akuma/sources/s%25/tenant-policy"
+        return httpx.Response(status, content=body)
+
+    http = _make_client_with_transport(httpx.MockTransport(handler))
+    try:
+        client = AkumaClient(http)
+        if status == 204 and not body:
+            assert client.delete_tenant_policy("s%") is None
+        else:
+            with pytest.raises(KaizenError) as exc:
+                client.delete_tenant_policy("s%")
+            assert exc.value.code == "INVALID_RESPONSE"
+    finally:
+        http.close()
+
+
 def test_http_client_handles_non_json_4xx_body_without_clobbering_data():
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(

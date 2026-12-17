@@ -1,5 +1,6 @@
 import pytest
 
+from kaizen import AkumaSourcesResponse
 from kaizen.errors import KaizenError, KaizenValidationError
 from kaizen.models import Guardrails
 from kaizen.services.akuma import AkumaClient
@@ -480,6 +481,36 @@ def test_akuma_list_sources_admission_metadata(metadata, expected):
     assert source.above_cap is expected[1]
     assert source.table_count_visible == expected[2]
     assert fake.calls == [("GET", "/v1/akuma/sources", None)]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_akuma_sample_source(existing):
+    path = "/v1/akuma/sources"
+    source = {"id": "sample", "isSample": True}
+    fake = FakeHttp({
+        path: {"sources": [source], "sampleAvailable": True},
+        path + "/sample": {"sourceId": "sample", "source": source, "alreadyExisted": existing},
+    })
+    client = AkumaClient(fake)
+    created = client.create_sample_source()
+    assert created.already_existed is existing
+    assert created.source_id == created.source.id == "sample"
+    assert created.source.is_sample is True
+    response = client.list_sources_response()
+    assert isinstance(response, AkumaSourcesResponse)
+    assert response.sample_available is True
+    assert response.count == 1
+    assert response.sources == client.list_sources() == [created.source]
+    assert fake.calls == [("POST", path + "/sample", {}), ("GET", path, None), ("GET", path, None)]
+
+
+def test_akuma_sources_response_legacy_defaults_and_explicit_count():
+    path = "/v1/akuma/sources"
+    client = AkumaClient(FakeHttp({path: {"sources": [{"id": "legacy"}], "count": 7}}))
+    response = client.list_sources_response()
+    assert response.count == 7
+    assert response.sample_available is False
+    assert response.sources[0].is_sample is False
 
 
 def test_akuma_create_source_maps_response():
@@ -1215,7 +1246,7 @@ def test_akuma_confirmed_decode_requires_fields():
     {"verdict": "DataCompatible", "checks": []},
     {"verdict": "DataCompatible", "verificationId": "v", "expiresAt": "t",
      "expectedActiveVersion": True, "target": _DECODE_TARGET,
-     "preview": {"categoryOrScope": None, "codeToMeaning": {}}, "digests": _DECODE_DIGESTS},
+     "preview": {"categoryOrScope": None, "codeToMeaning": {"A": "Active"}}, "digests": _DECODE_DIGESTS},
     {"verdict": "Contradicted", "checks": [{"truncated": "no"}]},
 ])
 def test_akuma_check_confirmed_decode_rejects_malformed_response(body):
@@ -1571,3 +1602,520 @@ def test_akuma_confirmed_decode_rejects_invalid_requests_locally():
             call()
         assert exc_info.value.code == "INVALID_REQUEST"
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("inline,limit", [(True, 100), (False, 250)])
+def test_confirmed_decode_pair_limits(inline, limit):
+    from kaizen import AkumaCheckConfirmedDecodeRequest, KaizenError
+
+    pairs = {str(i): "Active" for i in range(limit)}
+    target = {**_DRIFT_TARGET, "kind": "inline_dictionary"} if inline else _DECODE_TARGET
+    preview = {"categoryOrScope": None, "codeToMeaning": pairs}
+    body = {**_COMPATIBLE, "target": target, "preview": preview}
+    active = {"id": "c", "version": 1, "confirmedAt": "now", "target": target,
+              "selection": preview, "digests": _DECODE_DIGESTS}
+    http = FakeHttp({_CHECK_PATH: body, _CHECK_PATH[:-6]: {"active": [active], "drifted": []}})
+    client = AkumaClient(http)
+    if inline:
+        req = AkumaCheckConfirmedDecodeRequest(
+            "public", "orders", "status_code", kind="inline_dictionary", code_to_meaning=pairs
+        )
+        assert client.check_confirmed_decode("s1", req).preview.code_to_meaning == pairs
+    else:
+        assert _check(body).preview.code_to_meaning == pairs
+    assert client.list_confirmed_decodes("s1").active[0].selection.code_to_meaning == pairs
+    pairs["extra"] = "Extra"
+    if inline:
+        with pytest.raises(KaizenError) as exc:
+            client.check_confirmed_decode("s1", req)
+        assert exc.value.code == "INVALID_REQUEST"
+    for invalid in (pairs, {}):
+        preview["codeToMeaning"] = invalid
+        for call in (lambda: _check(body), lambda: client.list_confirmed_decodes("s1")):
+            with pytest.raises(KaizenError) as exc:
+                call()
+            assert exc.value.code == "INVALID_RESPONSE"
+
+
+def test_inline_confirmed_decode():
+    from kaizen import AkumaCheckConfirmedDecodeRequest, KaizenError
+
+    target = {**_DRIFT_TARGET, "kind": "inline_dictionary"}
+    warnings = [{"code": "unused_declared_codes", "unusedDeclaredCodeCount": 1}]
+    body = {**_COMPATIBLE, "target": target, "warnings": warnings}
+    active = {"id": "c", "version": 1, "confirmedAt": "now", "target": target,
+              "selection": body["preview"], "digests": _DECODE_DIGESTS}
+    http = FakeHttp({_CHECK_PATH: body, _CHECK_PATH[:-6]: {"active": [active], "drifted": []}})
+    client = AkumaClient(http)
+    req = AkumaCheckConfirmedDecodeRequest(
+        "public", "orders", "status_code", kind="inline_dictionary", code_to_meaning={"A": "Active"}
+    )
+    result = client.check_confirmed_decode("s1", req)
+    assert http.calls == [("POST", _CHECK_PATH, {**target, "codeToMeaning": {"A": "Active"}})]
+    assert result.target.kind == req.kind and result.target.lookup_table is None
+    assert result.warnings[0].unused_declared_code_count == 1
+    assert client.list_confirmed_decodes("s1").active[0].target == result.target
+    for bad in ({"lookup_table": "x"}, {"lookup_table": ""}, {"lookup_schema": ""},
+                {"code_column": ""}, {"label_column": ""}, {"scope_column": ""},
+                {"category_or_scope": ""}, {"code_to_meaning": {}},
+                {"kind": "other"}, {"code_to_meaning": {"x": "é" * 65}}):
+        with pytest.raises(KaizenError) as exc:
+            client.check_confirmed_decode("s1", AkumaCheckConfirmedDecodeRequest(**{**vars(req), **bad}))
+        assert exc.value.code == "INVALID_REQUEST"
+    for kind in (None, "lookup_table"):
+        lookup = AkumaCheckConfirmedDecodeRequest(
+            "public", "orders", "status_code", "public", "statuses", "code", "label",
+            kind=kind, scope_column="", code_to_meaning={},
+        )
+        with pytest.raises(KaizenError) as exc:
+            client.check_confirmed_decode("s1", lookup)
+        assert exc.value.code == "INVALID_REQUEST"
+    assert len(http.calls) == 2
+    for bad in ({"target": {**target, "lookupSchema": "x"}},
+                {"target": {**target, "categoryOrScope": None}},
+                {"target": {**target, "categoryOrScope": "x"}},
+                {"warnings": [{**warnings[0], "unusedDeclaredCodeCount": False}]}):
+        with pytest.raises(KaizenError) as exc:
+            _check({**body, **bad})
+        assert exc.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.parametrize("proof", ["proven_inline_case", "proven_inline_case_and_literal"])
+def test_inline_confirmed_semantic(proof):
+    result = _interactive({
+        "status": "completed", "result": {"sql": "SELECT 1"},
+        "confirmedSemantics": [{**_SEMANTIC, "proofKind": proof}], "driftedSemantics": [],
+    })
+    assert result.confirmed_semantics[0].proof_kind == proof
+
+
+def test_akuma_suggest_confirmed_decodes():
+    from kaizen import (
+        AkumaSuggestConfirmedDecodesRequest,
+        AkumaSuggestConfirmedDecodesResponse,
+        AkumaSuggestedInlineCandidate,
+        AkumaSuggestedLookupCandidate,
+    )
+
+    path = "/v1/akuma/sources/src%2F1%20x/confirmed-decodes/suggest"
+    source = "src/1 x"
+    column = {"sourceSchema": "public", "sourceTable": "orders", "sourceColumn": "status"}
+    lookup = {
+        **column, "lookupSchema": "public", "lookupTable": "statuses", "codeColumn": "id",
+        "labelColumn": "name", "reason": "foreign_key", "alreadyConfirmed": True,
+    }
+    inline = {**column, "sourceType": "text", "estimatedDistinct": 0, "alreadyConfirmed": False}
+    discovery = {"mode": "discover", "inlineCandidates": [inline], "lookupCandidates": [lookup]}
+    fake = FakeHttp({path: discovery})
+    client = AkumaClient(fake)
+    result = client.suggest_confirmed_decodes(source)
+    assert fake.calls[-1] == ("POST", path, {})
+    assert isinstance(result, AkumaSuggestConfirmedDecodesResponse)
+    assert result.lookup_candidates == [
+        AkumaSuggestedLookupCandidate(
+            "public", "orders", "status", "public", "statuses", "id", "name", "foreign_key", True
+        )
+    ]
+    assert result.inline_candidates == [
+        AkumaSuggestedInlineCandidate("public", "orders", "status", "text", 0, False)
+    ]
+    req = AkumaSuggestConfirmedDecodesRequest("public", "orders", "status")
+    ok = {
+        **column, "mode": "codes", "status": "ok", "codes": ["A", "B"],
+        "sourceType": "text", "alreadyConfirmed": False,
+    }
+    fake.responses[path] = ok
+    result = client.suggest_confirmed_decodes(source, req)
+    assert fake.calls[-1] == ("POST", path, column)
+    assert result.codes == ["A", "B"] and result.already_confirmed is False
+    refused = {
+        "mode": "codes", "status": "refused", "refusalReason": "policy_denied", "codes": []
+    }
+    fake.responses[path] = refused
+    result = client.suggest_confirmed_decodes(source, req)
+    assert result.codes == [] and result.refusal_reason == "policy_denied"
+    for bad_source, bad_req in [("", None), (source, AkumaSuggestConfirmedDecodesRequest("public"))]:
+        with pytest.raises(KaizenError) as exc:
+            client.suggest_confirmed_decodes(bad_source, bad_req)
+        assert exc.value.code == "INVALID_REQUEST"
+    assert len(fake.calls) == 3
+    for bad, request in [
+        ({**refused, "codes": ["private"]}, req), ({**ok, "alreadyConfirmed": None}, req),
+        (discovery, req), ({**discovery, "inlineCandidates": [{**inline, "estimatedDistinct": False}]}, None),
+    ]:
+        fake.responses[path] = bad
+        with pytest.raises(KaizenError) as exc:
+            client.suggest_confirmed_decodes(source, request)
+        assert exc.value.code == "INVALID_RESPONSE"
+
+
+_TENANT_NOW = "2026-01-02T00:00:00Z"
+_TENANT_POLICY = {
+    "mode": "column_scope", "tenantColumn": "org_id", "tenantValueType": "text",
+    "rlsSessionSetting": None, "tenantSchemaPrefix": None, "allowedTables": [],
+    "sharedReferenceTables": [], "sharedReferenceSchemas": [], "sourceId": "s",
+    "policyRevision": 2, "createdAt": _TENANT_NOW, "updatedAt": _TENANT_NOW,
+}
+_TENANT_TOKEN = {
+    "token": "kzt_v1.example", "expiresAt": _TENANT_NOW, "policyRevision": 2,
+    "sourceId": "s", "mode": "column_scope",
+}
+_UNANSWERED_ITEM = {
+    "promptSha256": "a", "count": 1, "distinctTenantCount": 1, "reason": "tenant_scope_unproven",
+    "scoped": True, "lastSeenAt": _TENANT_NOW, "samplePrompt": None,
+}
+_UNANSWERED = {
+    "sourceId": "s", "window": "24h", "totalUnanswered": 2,
+    "questions": [
+        _UNANSWERED_ITEM,
+        {**_UNANSWERED_ITEM, "promptSha256": "b", "distinctTenantCount": 0,
+         "scoped": False, "samplePrompt": "Sales?"},
+    ],
+}
+
+
+def test_akuma_tenant_owner_requests():
+    from kaizen import (
+        AkumaSourceTenantPolicy,
+        AkumaTenantPolicyInput,
+        AkumaTenantTokenRequest,
+        AkumaTenantTokenResponse,
+        AkumaUnansweredQuestion,
+        AkumaUnansweredQuestionsResponse,
+    )
+
+    base = "/v1/akuma/sources/s%25/"
+    policy = base + "tenant-policy"
+    tokens = base + "tenant-tokens"
+    listing = base + "unanswered-questions"
+    filtered = listing + "?window=24h&scope=all&limit=100"
+    fake = FakeHttp({
+        policy: _TENANT_POLICY, tokens: _TENANT_TOKEN,
+        filtered: _UNANSWERED, listing: {**_UNANSWERED, "totalUnanswered": 0, "questions": []},
+    })
+    client = AkumaClient(fake)
+    current = client.get_tenant_policy("s%")
+    assert isinstance(current, AkumaSourceTenantPolicy)
+    assert current.tenant_column == "org_id" and current.policy_revision == 2
+    assert current.tenant_schema_prefix is None
+    assert client.upsert_tenant_policy("s%", AkumaTenantPolicyInput(
+        "column_scope", tenant_column="org_id", tenant_value_type="text",
+    )) == current
+    issued = client.mint_tenant_token("s%", AkumaTenantTokenRequest(tenant_value="a", ttl_seconds=60))
+    assert isinstance(issued, AkumaTenantTokenResponse) and issued.token == "kzt_v1.example"
+    result = client.list_unanswered_questions("s%", window="24h", scope="all", limit=100)
+    assert isinstance(result, AkumaUnansweredQuestionsResponse) and result.total_unanswered == 2
+    assert isinstance(result.questions[0], AkumaUnansweredQuestion)
+    assert [q.sample_prompt for q in result.questions] == [None, "Sales?"]
+    assert client.list_unanswered_questions("s%").questions == []
+    assert fake.calls == [
+        ("GET", policy, None),
+        ("PUT", policy, {"mode": "column_scope", "tenantColumn": "org_id",
+                         "tenantValueType": "text"}, None),
+        ("POST", tokens, {"tenantValue": "a", "ttlSeconds": 60}),
+        ("GET", filtered, None), ("GET", listing, None),
+    ]
+    fake.responses[listing] = {**_UNANSWERED, "questions": [{**_UNANSWERED_ITEM, "scoped": False}]}
+    assert client.list_unanswered_questions("s%").questions[0].sample_prompt is None
+
+    fake.responses[policy] = {
+        **_TENANT_POLICY, "mode": "schema_per_tenant", "tenantColumn": None,
+        "tenantValueType": None, "tenantSchemaPrefix": "org_", "sharedReferenceSchemas": ["ref"],
+    }
+    fake.responses[tokens] = {**_TENANT_TOKEN, "mode": "schema_per_tenant"}
+    updated = client.upsert_tenant_policy("s%", AkumaTenantPolicyInput(
+        "schema_per_tenant", tenant_schema_prefix="org_", shared_reference_schemas=["ref"],
+    ))
+    assert updated.shared_reference_schemas == ["ref"]
+    client.mint_tenant_token("s%", AkumaTenantTokenRequest(tenant_schema="org_a", ttl_seconds=86400))
+    assert fake.calls[-1] == ("POST", tokens, {"tenantSchema": "org_a", "ttlSeconds": 86400})
+
+
+def test_akuma_tenant_policy_read_modify_write_sends_only_writable_fields():
+    path = "/v1/akuma/sources/s/tenant-policy"
+    fake = FakeHttp({path: _TENANT_POLICY})
+    client = AkumaClient(fake)
+    current = client.get_tenant_policy("s")
+    current.tenant_column = "account_id"
+    fake.responses[path] = {**_TENANT_POLICY, "tenantColumn": "account_id", "policyRevision": 3}
+    assert client.upsert_tenant_policy("s", current).policy_revision == 3
+    assert fake.calls[-1] == ("PUT", path, {
+        "mode": "column_scope", "tenantColumn": "account_id", "tenantValueType": "text",
+        "allowedTables": [], "sharedReferenceTables": [], "sharedReferenceSchemas": [],
+    }, None)
+
+
+def test_akuma_tenant_invalid_requests_before_http():
+    from kaizen import AkumaTenantPolicyInput, AkumaTenantTokenRequest
+
+    fake = FakeHttp({})
+    client = AkumaClient(fake)
+
+    def invalid(method, *args, **kwargs):
+        with pytest.raises(KaizenError) as exc:
+            method(*args, **kwargs)
+        assert exc.value.code == "INVALID_REQUEST"
+
+    for source in (None, "", ".", "..", " x", "x y", "s/1", "s?", "s#", "s\t"):
+        invalid(client.get_tenant_policy, source)
+        invalid(client.delete_tenant_policy, source)
+    column = {"mode": "column_scope", "tenant_column": "org_id", "tenant_value_type": "text"}
+    for fields in [
+        {"mode": "other"}, {"mode": "column_scope"}, {**column, "tenant_column": " "},
+        {**column, "tenant_value_type": "int"}, {**column, "tenant_schema_prefix": "x"},
+        {**column, "shared_reference_schemas": ["ref"]},
+        {**column, "allowed_tables": [f"public.t{i}" for i in range(101)]},
+        {**column, "allowed_tables": ["public.t", "public.t"]},
+        {**column, "shared_reference_tables": ["public.t", "public.t"]},
+        {**column, "shared_reference_tables": [" "]},
+    ]:
+        invalid(client.upsert_tenant_policy, "s", AkumaTenantPolicyInput(**fields))
+    for fields in [
+        {"tenant_column": "x"}, {"tenant_value_type": "text"}, {"rls_session_setting": "app.x"},
+        {"allowed_tables": ["public.x"]}, {"shared_reference_tables": ["public.x"]},
+        {"shared_reference_schemas": [1]}, {"shared_reference_schemas": "x"},
+        {"shared_reference_schemas": ["ref", "ref"]},
+    ]:
+        invalid(client.upsert_tenant_policy, "s", AkumaTenantPolicyInput("schema_per_tenant", **fields))
+    for fields in [{}, {"tenant_value": "x", "tenant_schema": "y"}, {"tenant_value": 1},
+                   {"tenant_schema": " "}, {"tenant_value": "", "tenant_schema": "x"}]:
+        invalid(client.mint_tenant_token, "s", AkumaTenantTokenRequest(**fields))
+    for ttl in (0, 59, 86401, True, 60.5, "60"):
+        invalid(client.mint_tenant_token, "s", AkumaTenantTokenRequest(tenant_value="x", ttl_seconds=ttl))
+    for fields in ({"window": "1d"}, {"scope": "owner"}, {"limit": 0}, {"limit": 101},
+                   {"limit": True}, {"limit": 1.5}):
+        invalid(client.list_unanswered_questions, "s", **fields)
+    assert fake.calls == []
+
+
+def test_akuma_tenant_invalid_responses():
+    from kaizen import AkumaTenantTokenRequest
+
+    base = "/v1/akuma/sources/s/"
+    fake = FakeHttp({})
+    client = AkumaClient(fake)
+    schema_policy = {
+        **_TENANT_POLICY, "mode": "schema_per_tenant",
+        "tenantColumn": None, "tenantValueType": None,
+    }
+    nullable_fields = ("tenantColumn", "tenantValueType", "rlsSessionSetting", "tenantSchemaPrefix")
+    for route, method, args, bodies in [
+        ("tenant-policy", client.get_tenant_policy, (), [
+            *[{k: v for k, v in schema_policy.items() if k != field} for field in nullable_fields],
+            {**_TENANT_POLICY, "tenantValueType": None}, {**_TENANT_POLICY, "policyRevision": 0},
+            {**_TENANT_POLICY, "updatedAt": False}, {**_TENANT_POLICY, "allowedTables": None},
+        ]),
+        ("tenant-tokens", client.mint_tenant_token, (AkumaTenantTokenRequest(tenant_value="a"),), [
+            {**_TENANT_TOKEN, "mode": "invalid"}, {**_TENANT_TOKEN, "policyRevision": True},
+            {**_TENANT_TOKEN, "token": ""}, {**_TENANT_TOKEN, "expiresAt": None},
+            {**_TENANT_TOKEN, "token": "other.example"},
+        ]),
+        ("unanswered-questions", client.list_unanswered_questions, (), [
+            {**_UNANSWERED, "totalUnanswered": False}, {**_UNANSWERED, "questions": None},
+            *[{**_UNANSWERED, "questions": [q]} for q in [
+                {k: v for k, v in _UNANSWERED_ITEM.items() if k != "samplePrompt"},
+                {**_UNANSWERED_ITEM, "samplePrompt": 1}, {**_UNANSWERED_ITEM, "scoped": 0},
+                {**_UNANSWERED_ITEM, "samplePrompt": "Sales?"},
+                {**_UNANSWERED_ITEM, "distinctTenantCount": -1}, {**_UNANSWERED_ITEM, "count": True},
+            ]],
+        ]),
+    ]:
+        for body in [None, {}, *bodies]:
+            fake.responses[base + route] = body
+            with pytest.raises(KaizenError) as exc:
+                method("s", *args)
+            assert exc.value.code == "INVALID_RESPONSE"
+
+
+def test_akuma_interactive_tenant_scope():
+    from kaizen import AkumaTenantScopeReceipt
+
+    receipt = {
+        "mode": "column_ast", "verified": True, "scopedTables": 1, "sharedReferenceTables": 0,
+        "rlsArmed": False, "checker": "sql_parser_pg+db_txn",
+    }
+    completed = {"status": "completed", "result": {"sql": "select 1"}, "tenantScope": receipt}
+    assert _interactive(completed).tenant_scope == AkumaTenantScopeReceipt(
+        "column_ast", True, 1, 0, False, "sql_parser_pg+db_txn"
+    )
+    refusal = {"status": "abstained", "code": "tenant_scope_unproven"}
+    assert _interactive(refusal).code == "tenant_scope_unproven"
+    assert _interactive({"status": "unmatched", "code": "no_match"}).code == "no_match"
+    armed = {**receipt, "mode": "column_ast_and_rls", "rlsArmed": True}
+    assert _interactive({**completed, "tenantScope": armed}).tenant_scope.rls_armed is True
+    clarification = {
+        "clarificationToken": "t", "question": "Which?", "expiresAt": _TENANT_NOW,
+        "options": [{"id": "1", "label": "a"}, {"id": "2", "label": "b"}],
+    }
+    for body in [
+        {"status": "completed", "result": {}, "code": refusal["code"]},
+        {**completed, "code": refusal["code"]}, {**completed, "code": "other"},
+        {**completed, "tenantScope": {**armed, "rlsArmed": False}},
+        {**completed, "tenantScope": {**armed, "checker": "sql_parser_pg"}},
+        {**completed, "tenantScope": {**armed, "mode": "column_ast"}},
+        {**completed, "tenantScope": {**armed, "mode": "schema_per_tenant"}},
+        {**refusal, "tenantScope": receipt}, {**refusal, "code": None}, {**refusal, "code": 1},
+        {"status": "needs_clarification", "clarification": clarification, "tenantScope": receipt},
+        {**completed, "tenantScope": None}, {**completed, "tenantScope": {}},
+        *[{**completed, "tenantScope": {**receipt, **fields}} for fields in [
+            {"mode": "other"}, {"checker": "other"}, {"verified": False}, {"verified": 1},
+            {"rlsArmed": 0}, {"scopedTables": -1}, {"sharedReferenceTables": True},
+        ]],
+    ]:
+        with pytest.raises(KaizenError) as exc:
+            _interactive(body)
+        assert exc.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_akuma_source_operations(use_async):
+    from kaizen import (
+        AkumaCreateAlertRequest,
+        AkumaCreateSavedQueryRequest,
+        AkumaCurationInput,
+        AkumaEvaluateAlertRequest,
+        AkumaRunSavedQueryRequest,
+        AkumaUpdateAlertRequest,
+        AkumaUpdateSavedQueryRequest,
+        AkumaVerifySavedQueryRequest,
+        AsyncAkumaClient,
+    )
+
+    base = "/v1/akuma/sources/s"
+    cur = base + "/curation"
+    saved = base + "/saved-queries"
+    alerts = base + "/alerts"
+    rule = dict(
+        id="c",
+        entityKind="table",
+        entityName="orders",
+        displayName="Orders",
+        excludedFromQueries=False,
+        excludedFromOnboarding=True,
+    )
+    query = dict(
+        id="q",
+        sourceId="s",
+        name="Count",
+        description="",
+        prompt="",
+        sql="SELECT 1",
+        sqlDigest="d",
+        dialect="postgres",
+        favorite=False,
+        verificationStatus="verified",
+        verifiedBy="owner",
+        verifiedAt="now",
+        verifiedSchemaRevision=1,
+        verifiedConnectionGeneration=1,
+        invalidatedReason="",
+        invalidatedAt=None,
+        lastRunAt=None,
+        createdAt="now",
+        updatedAt="now",
+    )
+    alert = dict(
+        id="a",
+        sourceId="s",
+        name="Zero",
+        targetType="verified_query",
+        savedQueryId="q",
+        schedule="daily",
+        endpointId="e",
+        conditionType="threshold_lt",
+        thresholdValue=0,
+        status="active",
+        cooldownMinutes=0,
+        lastValue=None,
+        pauseReason=None,
+        lastEvaluatedAt=None,
+        lastTriggeredAt=None,
+        lastError=None,
+        nextRunAt="later",
+        createdAt="now",
+        updatedAt="now",
+    )
+    event = dict(
+        id="ev",
+        ruleId="a",
+        status="dry_run",
+        matched=False,
+        value=0,
+        reason=None,
+        createdAt="now",
+        deliveryStatus=None,
+        attempts=0,
+        lastResponseCode=None,
+    )
+    fake = FakeHttp(
+        {
+            ("GET", cur): {"sourceId": "s", "rules": [rule]},
+            ("PUT", cur): rule,
+            ("GET", saved): {"sourceId": "s", "queries": [query]},
+            ("POST", saved): query,
+            saved + "/q": query,
+            saved + "/q/verify": query,
+            saved + "/q/unverify": query,
+            saved + "/q/run": dict(query, rows=[{"n": 1}], truncated=False),
+            ("GET", alerts): {"sourceId": "s", "alerts": [alert]},
+            ("POST", alerts): alert,
+            alerts + "/a": alert,
+            alerts + "/a/events": {"events": [event]},
+            alerts + "/a/evaluate": event,
+        }
+    )
+    fake.delete_no_content = lambda path: fake.calls.append(("DELETE", path))
+    client = AkumaClient(fake)
+    if use_async:
+        client = AsyncAkumaClient(client)
+
+    async def call(method, *args):
+        response = getattr(client, method)("s", *args)
+        return await response if use_async else response
+
+    assert (await call("list_curation")).rules[0].entity_name == "orders"
+    assert (
+        await call(
+            "upsert_curation_rule",
+            AkumaCurationInput("table", "orders", excluded_from_onboarding=True),
+        )
+    ).id == "c"
+    assert (await call("list_saved_queries")).queries[0].id == "q"
+    await call("create_saved_query", AkumaCreateSavedQueryRequest("Count", "SELECT 1"))
+    await call("update_saved_query", "q", AkumaUpdateSavedQueryRequest(favorite=False))
+    await call("verify_saved_query", "q", AkumaVerifySavedQueryRequest("d"))
+    run = await call("run_saved_query", "q", AkumaRunSavedQueryRequest(require_verified=True))
+    assert run.rows == [{"n": 1}] and run.verification_status == "verified"
+    assert (await call("list_alerts")).alerts[0].last_value is None
+    created = await call(
+        "create_alert",
+        AkumaCreateAlertRequest(
+            "Zero",
+            "verified_query",
+            "e",
+            "daily",
+            "threshold_lt",
+            saved_query_id="q",
+            threshold_value=0,
+            cooldown_minutes=0,
+        ),
+    )
+    assert created.cooldown_minutes == 0
+    assert not (await call("evaluate_alert", "a", AkumaEvaluateAlertRequest(True))).matched
+    assert (await call("list_alert_events", "a")).events[0].value == 0
+    await call("update_alert", "a", AkumaUpdateAlertRequest("paused"))
+    await call("unverify_saved_query", "q")
+    await call("delete_alert", "a")
+    await call("delete_saved_query", "q")
+    await call("delete_curation_rule", "c")
+    assert fake.calls[4][2] == {"favorite": False}
+    assert fake.calls[5][2] == {"expectedSqlDigest": "d"}
+    assert fake.calls[6][2] == {"requireVerified": True}
+    assert fake.calls[8][2]["thresholdValue"] == fake.calls[8][2]["cooldownMinutes"] == 0
+    assert fake.calls[9][2] == {"dryRun": True}
+    assert fake.calls[-3:] == [
+        ("DELETE", alerts + "/a"),
+        ("DELETE", saved + "/q"),
+        ("DELETE", cur + "/c"),
+    ]

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from .._types import QueryMode, SQLDialect
 from ..errors import KaizenError
 from ..http import HttpClient
 from ..models import (
     AkumaActiveConfirmedDecode,
+    AkumaAlertEvent,
+    AkumaAlertEventsResponse,
+    AkumaAlertRule,
+    AkumaAlertsResponse,
     AkumaCheckConfirmedDecodeRequest,
     AkumaCheckConfirmedDecodeResponse,
     AkumaClarification,
@@ -23,7 +28,13 @@ from ..models import (
     AkumaConfirmedDecodeTarget,
     AkumaConfirmedDecodeWarning,
     AkumaConfirmedSemantic,
+    AkumaCreateAlertRequest,
     AkumaCreateMetricDefinitionResponse,
+    AkumaCreateSavedQueryRequest,
+    AkumaCurationInput,
+    AkumaCurationResponse,
+    AkumaCurationRule,
+    AkumaEvaluateAlertRequest,
     AkumaExplainResponse,
     AkumaForgetMetricDefinitionResponse,
     AkumaInteractiveQueryResponse,
@@ -49,10 +60,29 @@ from ..models import (
     AkumaProvenanceWarning,
     AkumaQueryResponse,
     AkumaRevokeConfirmedDecodeRequest,
+    AkumaRunSavedQueryRequest,
+    AkumaSavedQueriesResponse,
+    AkumaSavedQuery,
+    AkumaSavedQueryRun,
     AkumaSchemaResponse,
     AkumaSource,
     AkumaSourceMutationResponse,
+    AkumaSourcesResponse,
+    AkumaSourceTenantPolicy,
+    AkumaSuggestConfirmedDecodesRequest,
+    AkumaSuggestConfirmedDecodesResponse,
+    AkumaSuggestedInlineCandidate,
+    AkumaSuggestedLookupCandidate,
     AkumaTable,
+    AkumaTenantPolicyInput,
+    AkumaTenantScopeReceipt,
+    AkumaTenantTokenRequest,
+    AkumaTenantTokenResponse,
+    AkumaUnansweredQuestion,
+    AkumaUnansweredQuestionsResponse,
+    AkumaUpdateAlertRequest,
+    AkumaUpdateSavedQueryRequest,
+    AkumaVerifySavedQueryRequest,
     Guardrails,
 )
 
@@ -307,8 +337,27 @@ class AkumaClient:
             except (KeyError, TypeError, ValueError, AttributeError) as error:
                 raise _metric_response_error(result) from error
 
+        if "code" in result and not isinstance(result["code"], str):
+            raise KaizenError("invalid interactive response code", code="INVALID_RESPONSE")
+        if status == "completed" and result.get("code") == "tenant_scope_unproven":
+            raise KaizenError(
+                "completed query cannot have unproven tenant scope", code="INVALID_RESPONSE"
+            )
+        tenant_scope = None
+        if "tenantScope" in result:
+            try:
+                if status != "completed" or result.get("code"):
+                    raise ValueError("tenantScope requires completed status without an error code")
+                tenant_scope = _parse_tenant_scope(result["tenantScope"])
+            except ValueError as error:
+                raise KaizenError(
+                    "invalid interactive tenantScope", code="INVALID_RESPONSE", data=result
+                ) from error
+
         return AkumaInteractiveQueryResponse(
             status=status,
+            code=result.get("code"),
+            tenant_scope=tenant_scope,
             result=parsed_result,
             clarification=parsed_clarification,
             provenance=parsed_provenance,
@@ -518,6 +567,113 @@ class AkumaClient:
             error=result.get("error"),
         )
 
+    def list_curation(self, source_id: str) -> AkumaCurationResponse:
+        """List glossary rules."""
+        path = _tenant_path(source_id, "curation")
+        data = self._http.request("GET", path)
+        return AkumaCurationResponse.from_dict(data)
+
+    def upsert_curation_rule(
+        self, source_id: str, request: AkumaCurationInput
+    ) -> AkumaCurationRule:
+        """Set a display name or exclusion for a table or column."""
+        path = _tenant_path(source_id, "curation")
+        data = self._http.request("PUT", path, request.to_dict())
+        return AkumaCurationRule.from_dict(data)
+
+    def delete_curation_rule(self, source_id: str, rule_id: str) -> None:
+        """Remove a glossary rule."""
+        path = _tenant_path(source_id, "curation") + "/" + _source_item(rule_id)
+        self._http.delete_no_content(path)
+
+    def list_saved_queries(self, source_id: str) -> AkumaSavedQueriesResponse:
+        """List saved SQL and current verification status."""
+        path = _tenant_path(source_id, "saved-queries")
+        data = self._http.request("GET", path)
+        return AkumaSavedQueriesResponse.from_dict(data)
+
+    def create_saved_query(
+        self, source_id: str, request: AkumaCreateSavedQueryRequest
+    ) -> AkumaSavedQuery:
+        """Save a read-only SQL draft."""
+        path = _tenant_path(source_id, "saved-queries")
+        data = self._http.request("POST", path, request.to_dict())
+        return AkumaSavedQuery.from_dict(data)
+
+    def update_saved_query(
+        self, source_id: str, query_id: str, request: AkumaUpdateSavedQueryRequest
+    ) -> AkumaSavedQuery:
+        """Edit a saved query. Changing SQL clears verification."""
+        path = _tenant_path(source_id, "saved-queries") + "/" + _source_item(query_id)
+        data = self._http.request("PATCH", path, request.to_dict())
+        return AkumaSavedQuery.from_dict(data)
+
+    def delete_saved_query(self, source_id: str, query_id: str) -> None:
+        """Delete a saved query and its alerts."""
+        path = _tenant_path(source_id, "saved-queries") + "/" + _source_item(query_id)
+        self._http.delete_no_content(path)
+
+    def verify_saved_query(
+        self, source_id: str, query_id: str, request: AkumaVerifySavedQueryRequest | None = None
+    ) -> AkumaSavedQuery:
+        """Verify SQL against the current source and exclusions."""
+        path = _tenant_path(source_id, "saved-queries") + "/" + _source_item(query_id) + "/verify"
+        data = self._http.request("POST", path, request.to_dict() if request else {})
+        return AkumaSavedQuery.from_dict(data)
+
+    def unverify_saved_query(self, source_id: str, query_id: str) -> AkumaSavedQuery:
+        """Clear verification and pause active alerts."""
+        path = _tenant_path(source_id, "saved-queries") + "/" + _source_item(query_id) + "/unverify"
+        data = self._http.request("POST", path)
+        return AkumaSavedQuery.from_dict(data)
+
+    def run_saved_query(
+        self, source_id: str, query_id: str, request: AkumaRunSavedQueryRequest | None = None
+    ) -> AkumaSavedQueryRun:
+        """Execute stored SQL without model generation."""
+        path = _tenant_path(source_id, "saved-queries") + "/" + _source_item(query_id) + "/run"
+        data = self._http.request("POST", path, request.to_dict() if request else {})
+        return AkumaSavedQueryRun.from_dict(data)
+
+    def list_alerts(self, source_id: str) -> AkumaAlertsResponse:
+        """List scheduled alerts."""
+        path = _tenant_path(source_id, "alerts")
+        data = self._http.request("GET", path)
+        return AkumaAlertsResponse.from_dict(data)
+
+    def create_alert(self, source_id: str, request: AkumaCreateAlertRequest) -> AkumaAlertRule:
+        """Schedule a verified query or active metric."""
+        path = _tenant_path(source_id, "alerts")
+        data = self._http.request("POST", path, request.to_dict())
+        return AkumaAlertRule.from_dict(data)
+
+    def update_alert(
+        self, source_id: str, alert_id: str, request: AkumaUpdateAlertRequest
+    ) -> AkumaAlertRule:
+        """Pause or resume a scheduled alert."""
+        path = _tenant_path(source_id, "alerts") + "/" + _source_item(alert_id)
+        data = self._http.request("PATCH", path, request.to_dict())
+        return AkumaAlertRule.from_dict(data)
+
+    def delete_alert(self, source_id: str, alert_id: str) -> None:
+        """Delete a scheduled alert and its history."""
+        path = _tenant_path(source_id, "alerts") + "/" + _source_item(alert_id)
+        self._http.delete_no_content(path)
+
+    def list_alert_events(self, source_id: str, alert_id: str) -> AkumaAlertEventsResponse:
+        """List the 50 most recent evaluations and delivery outcomes."""
+        path = _tenant_path(source_id, "alerts") + "/" + _source_item(alert_id) + "/events"
+        data = self._http.request("GET", path)
+        return AkumaAlertEventsResponse.from_dict(data)
+
+    def evaluate_alert(
+        self, source_id: str, alert_id: str, request: AkumaEvaluateAlertRequest | None = None
+    ) -> AkumaAlertEvent:
+        """Evaluate an active rule now."""
+        path = _tenant_path(source_id, "alerts") + "/" + _source_item(alert_id) + "/evaluate"
+        data = self._http.request("POST", path, request.to_dict() if request else {})
+        return AkumaAlertEvent.from_dict(data)
+
     def create_metric_definition(
         self,
         request: AkumaMetricDefinitionTokenRequest | AkumaMetricDefinitionRestoreRequest,
@@ -565,17 +721,142 @@ class AkumaClient:
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise _metric_response_error(result) from error
 
+    def get_tenant_policy(self, source_id: str) -> AkumaSourceTenantPolicy:
+        """Read the owner's current PostgreSQL tenant policy."""
+        return _parse_tenant_policy(self._http.get(_tenant_path(source_id, "tenant-policy")))
+
+    def upsert_tenant_policy(
+        self, source_id: str, policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy
+    ) -> AkumaSourceTenantPolicy:
+        """Replace the policy and invalidate earlier tenant tokens."""
+        path = _tenant_path(source_id, "tenant-policy")
+        if isinstance(policy, AkumaSourceTenantPolicy):
+            policy = policy.to_input()
+        if not isinstance(policy, AkumaTenantPolicyInput):
+            raise KaizenError("tenant policy is required", code="INVALID_REQUEST")
+        payload = policy.to_dict()
+        if not _valid_tenant_policy(payload):
+            raise KaizenError("invalid tenant policy", code="INVALID_REQUEST")
+        return _parse_tenant_policy(self._http.request("PUT", path, payload))
+
+    def delete_tenant_policy(self, source_id: str) -> None:
+        """Remove the policy. A successful delete has no body."""
+        path = _tenant_path(source_id, "tenant-policy")
+        self._http.delete_no_content(path)
+
+    def mint_tenant_token(
+        self, source_id: str, request: AkumaTenantTokenRequest
+    ) -> AkumaTenantTokenResponse:
+        """Mint a bearer token for one tenant's interactive queries."""
+        path = _tenant_path(source_id, "tenant-tokens")
+        if not isinstance(request, AkumaTenantTokenRequest):
+            raise KaizenError("tenant token request is required", code="INVALID_REQUEST")
+        value, schema, ttl = request.tenant_value, request.tenant_schema, request.ttl_seconds
+        if (
+            (value is None) == (schema is None)
+            or not _tenant_text(value if value is not None else schema)
+            or (ttl is not None and (type(ttl) is not int or not 60 <= ttl <= 86400))
+        ):
+            raise KaizenError("invalid tenant token request", code="INVALID_REQUEST")
+        result = self._http.post(path, request.to_dict())
+        try:
+            if not isinstance(result, dict) or result.get("mode") not in (
+                "column_scope", "schema_per_tenant"
+            ):
+                raise ValueError("invalid policy mode")
+            token = _cd_text(result, "token", required=True)
+            if not token.startswith("kzt_v1."):
+                raise ValueError("invalid tenant token prefix")
+            return AkumaTenantTokenResponse(
+                token=token,
+                expires_at=_cd_text(result, "expiresAt", required=True),
+                policy_revision=_cd_int(result, "policyRevision"),
+                mode=result["mode"],
+                source_id=_cd_text(result, "sourceId", required=True),
+            )
+        except ValueError as error:
+            raise KaizenError("invalid tenant token response", code="INVALID_RESPONSE") from error
+
+    def list_unanswered_questions(
+        self,
+        source_id: str,
+        *,
+        window: str | None = None,
+        scope: str | None = None,
+        limit: int | None = None,
+    ) -> AkumaUnansweredQuestionsResponse:
+        """List groups of unanswered prompts, most frequent first."""
+        path = _tenant_path(source_id, "unanswered-questions")
+        if (
+            (window is not None and window not in _UNANSWERED_WINDOWS)
+            or (scope is not None and scope not in ("all", "scoped", "unscoped"))
+            or (limit is not None and (type(limit) is not int or not 1 <= limit <= 100))
+        ):
+            raise KaizenError("invalid unanswered questions filters", code="INVALID_REQUEST")
+        filters = {"window": window, "scope": scope, "limit": limit}
+        query = urlencode({k: v for k, v in filters.items() if v is not None})
+        result = self._http.get(path + ("?" + query if query else ""))
+        try:
+            if not isinstance(result, dict) or result.get("window") not in _UNANSWERED_WINDOWS:
+                raise ValueError("invalid window")
+            return AkumaUnansweredQuestionsResponse(
+                source_id=_cd_text(result, "sourceId", required=True),
+                window=result["window"],
+                total_unanswered=_cd_int(result, "totalUnanswered", minimum=0),
+                questions=[
+                    _parse_unanswered_question(q) for q in _confirmed_entries(result, "questions")
+                ],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise KaizenError(
+                "invalid unanswered questions response", code="INVALID_RESPONSE"
+            ) from error
+
+    def suggest_confirmed_decodes(
+        self, source_id: str, request: AkumaSuggestConfirmedDecodesRequest | None = None
+    ) -> AkumaSuggestConfirmedDecodesResponse:
+        """Discover catalog candidates or observed codes without staging a verification."""
+        path = _confirmed_decodes_path(source_id, "/suggest")
+        payload = request.to_dict() if request is not None else {}
+        target = None
+        if any(key in payload for key in ("sourceSchema", "sourceTable", "sourceColumn")):
+            try:
+                target = _parse_confirmed_decode_column(payload)
+            except (TypeError, ValueError) as error:
+                raise KaizenError(
+                    "supply all three source identifiers", code="INVALID_REQUEST"
+                ) from error
+        result = self._http.post(path, payload)
+        try:
+            return _parse_suggestions(result, target)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise KaizenError(
+                "invalid confirmed decode suggestion response", code="INVALID_RESPONSE"
+            ) from error
+
     def check_confirmed_decode(
         self, source_id: str, request: AkumaCheckConfirmedDecodeRequest
     ) -> AkumaCheckConfirmedDecodeResponse:
-        """Verify a lookup-table decode of a source column (default-off).
+        """Verify a lookup or inline decode of a source column (default-off).
 
         Branch on `verdict`: only `DataCompatible` returns a `verification_id`.
         """
         path = _confirmed_decodes_path(source_id, "/check")
         if request is None:
             raise KaizenError("check request is required", code="INVALID_REQUEST")
-        result = self._http.post(path, request.to_dict())
+        payload = request.to_dict()
+        try:
+            target = _parse_confirmed_decode_target(payload)
+            if target.kind == "inline_dictionary":
+                if request.category_or_scope is not None or not _valid_inline_dictionary(
+                    request.code_to_meaning
+                ):
+                    raise ValueError("invalid inline dictionary")
+            elif request.code_to_meaning is not None:
+                raise ValueError("lookup request contains dictionary")
+        except (KeyError, TypeError, ValueError) as error:
+            raise KaizenError("invalid confirmed decode request", code="INVALID_REQUEST") from error
+        result = self._http.post(path, payload)
         try:
             return _parse_check_confirmed_decode(result)
         except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -666,8 +947,17 @@ class AkumaClient:
         return _parse_source_mutation(result)
 
     def list_sources(self) -> list[AkumaSource]:
+        return self.list_sources_response().sources
+
+    def list_sources_response(self) -> AkumaSourcesResponse:
+        """List sources with the count and Orders Sample availability."""
         result = self._http.get("/v1/akuma/sources")
-        return [_parse_source(item) for item in result.get("sources", [])]
+        sources = [_parse_source(item) for item in result.get("sources", [])]
+        return AkumaSourcesResponse(
+            sources=sources,
+            count=result.get("count", len(sources)),
+            sample_available=bool(result.get("sampleAvailable", False)),
+        )
 
     def create_source(
         self,
@@ -686,6 +976,10 @@ class AkumaClient:
         result = self._http.post("/v1/akuma/sources", payload)
         return _parse_source_mutation(result)
 
+    def create_sample_source(self) -> AkumaSourceMutationResponse:
+        """Create or reopen the owner's read-only Orders Sample source."""
+        return _parse_source_mutation(self._http.post("/v1/akuma/sources/sample", {}))
+
     def delete_source(self, source_id: str) -> AkumaSourceMutationResponse:
         result = self._http.request("DELETE", f"/v1/akuma/sources/{source_id}")
         return _parse_source_mutation(result)
@@ -701,6 +995,7 @@ def _parse_source(result: dict[str, Any]) -> AkumaSource:
         name=result.get("name", ""),
         dialect=result.get("dialect", ""),
         is_manual=bool(result.get("isManual", False)),
+        is_sample=bool(result.get("isSample", False)),
         target_schemas=list(result.get("targetSchemas", []) or []),
         status=result.get("status", ""),
         created_at=result.get("createdAt", ""),
@@ -721,6 +1016,7 @@ def _parse_source_mutation(result: dict[str, Any]) -> AkumaSourceMutationRespons
         source_id=result.get("sourceId"),
         tables=result.get("tables"),
         source=source,
+        already_existed=result.get("alreadyExisted"),
     )
 
 
@@ -860,6 +1156,118 @@ def _parse_metric(payload: dict[str, Any]) -> AkumaMetric:
     )
 
 
+_UNANSWERED_WINDOWS = ("24h", "7d", "30d")
+
+
+def _source_item(item: str) -> str:
+    if not item.strip() or item in (".", ".."):
+        raise KaizenError("invalid resource ID", code="INVALID_REQUEST")
+    return quote(item, safe="")
+
+
+def _tenant_path(source_id: str, resource: str) -> str:
+    if (
+        not isinstance(source_id, str)
+        or source_id in ("", ".", "..")
+        or any(c.isspace() or c in "/?#" for c in source_id)
+    ):
+        raise KaizenError("invalid source_id", code="INVALID_REQUEST")
+    return f"/v1/akuma/sources/{quote(source_id, safe='')}/{resource}"
+
+
+def _tenant_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_tenant_policy(p: dict[str, Any]) -> bool:
+    for key in ("allowedTables", "sharedReferenceTables", "sharedReferenceSchemas"):
+        names = p.get(key, [])
+        if not isinstance(names, list) or len(names) > 100 or not all(map(_tenant_text, names)):
+            return False
+        if len(set(names)) != len(names):
+            return False
+    if p.get("mode") == "column_scope":
+        return (
+            _tenant_text(p.get("tenantColumn"))
+            and p.get("tenantValueType") in ("text", "uuid", "int64")
+            and (p.get("rlsSessionSetting") is None or _tenant_text(p["rlsSessionSetting"]))
+            and p.get("tenantSchemaPrefix") is None
+            and not p.get("sharedReferenceSchemas")
+        )
+    return (
+        p.get("mode") == "schema_per_tenant"
+        and p.get("tenantColumn") is None
+        and p.get("tenantValueType") is None
+        and p.get("rlsSessionSetting") is None
+        and not p.get("allowedTables")
+        and not p.get("sharedReferenceTables")
+        and (p.get("tenantSchemaPrefix") is None or _tenant_text(p["tenantSchemaPrefix"]))
+    )
+
+
+def _parse_tenant_policy(value: Any) -> AkumaSourceTenantPolicy:
+    try:
+        if not isinstance(value, dict) or not _valid_tenant_policy(value):
+            raise ValueError("invalid policy")
+        return AkumaSourceTenantPolicy(
+            source_id=_cd_text(value, "sourceId", required=True),
+            policy_revision=_cd_int(value, "policyRevision"),
+            created_at=_cd_text(value, "createdAt", required=True),
+            updated_at=_cd_text(value, "updatedAt", required=True),
+            mode=value["mode"],
+            tenant_column=value["tenantColumn"],
+            tenant_value_type=value["tenantValueType"],
+            rls_session_setting=value["rlsSessionSetting"],
+            allowed_tables=value["allowedTables"],
+            shared_reference_tables=value["sharedReferenceTables"],
+            tenant_schema_prefix=value["tenantSchemaPrefix"],
+            shared_reference_schemas=value["sharedReferenceSchemas"],
+        )
+    except (KeyError, ValueError) as error:
+        raise KaizenError("invalid tenant policy response", code="INVALID_RESPONSE") from error
+
+
+def _parse_unanswered_question(q: dict[str, Any]) -> AkumaUnansweredQuestion:
+    sample = q["samplePrompt"]
+    if (
+        not isinstance(q["scoped"], bool)
+        or not isinstance(q["promptSha256"], str)
+        or not isinstance(q["reason"], str)
+        or (sample is not None and (q["scoped"] or not isinstance(sample, str)))
+    ):
+        raise ValueError("invalid question")
+    return AkumaUnansweredQuestion(
+        prompt_sha256=q["promptSha256"],
+        count=_cd_int(q, "count"),
+        distinct_tenant_count=_cd_int(q, "distinctTenantCount", minimum=0),
+        reason=q["reason"],
+        scoped=q["scoped"],
+        last_seen_at=_cd_text(q, "lastSeenAt", required=True),
+        sample_prompt=sample,
+    )
+
+
+def _parse_tenant_scope(value: Any) -> AkumaTenantScopeReceipt:
+    if (
+        not isinstance(value, dict)
+        or value.get("verified") is not True
+        or value.get("mode") not in ("column_ast", "column_ast_and_rls", "schema_per_tenant")
+        or value.get("checker") not in ("sql_parser_pg", "sql_parser_pg+db_txn")
+        or not isinstance(value.get("rlsArmed"), bool)
+        or value["rlsArmed"] != (value["mode"] == "column_ast_and_rls")
+        or (value["rlsArmed"] and value["checker"] != "sql_parser_pg+db_txn")
+    ):
+        raise ValueError("invalid tenant scope")
+    return AkumaTenantScopeReceipt(
+        mode=value["mode"],
+        verified=value["verified"],
+        scoped_tables=_cd_int(value, "scopedTables", minimum=0),
+        shared_reference_tables=_cd_int(value, "sharedReferenceTables", minimum=0),
+        rls_armed=value["rlsArmed"],
+        checker=value["checker"],
+    )
+
+
 def _confirmed_decodes_path(source_id: str, suffix: str) -> str:
     if not isinstance(source_id, str) or not source_id.strip():
         raise KaizenError("source_id is required", code="INVALID_REQUEST")
@@ -994,7 +1402,13 @@ def _parse_confirmed_semantic(payload: dict[str, Any]) -> AkumaConfirmedSemantic
 
 
 def _parse_confirmed_decode_column(payload: dict[str, Any]) -> AkumaConfirmedDecodeColumn:
+    kind = payload.get("kind")
+    if "kind" in payload and kind not in ("inline_dictionary", "lookup_table"):
+        raise ValueError("invalid decode kind")
+    if kind == "inline_dictionary" and "categoryOrScope" in payload:
+        raise ValueError("inline target contains categoryOrScope")
     return AkumaConfirmedDecodeColumn(
+        kind=kind,
         source_schema=_cd_text(payload, "sourceSchema", required=True),
         source_table=_cd_text(payload, "sourceTable", required=True),
         source_column=_cd_text(payload, "sourceColumn", required=True),
@@ -1015,19 +1429,117 @@ def _parse_confirmed_decode_drift(payload: dict[str, Any]) -> AkumaConfirmedDeco
 
 
 def _parse_confirmed_decode_target(payload: dict[str, Any]) -> AkumaConfirmedDecodeTarget:
+    column = _parse_confirmed_decode_column(payload)
+    inline = column.kind == "inline_dictionary"
+    lookup_fields = ("lookupSchema", "lookupTable", "codeColumn", "labelColumn", "scopeColumn")
+    if inline and any(key in payload for key in lookup_fields):
+        raise ValueError("inline target contains lookup fields")
     return AkumaConfirmedDecodeTarget(
-        source_schema=_cd_text(payload, "sourceSchema", required=True),
-        source_table=_cd_text(payload, "sourceTable", required=True),
-        source_column=_cd_text(payload, "sourceColumn", required=True),
-        lookup_schema=_cd_text(payload, "lookupSchema", required=True),
-        lookup_table=_cd_text(payload, "lookupTable", required=True),
-        code_column=_cd_text(payload, "codeColumn", required=True),
-        label_column=_cd_text(payload, "labelColumn", required=True),
+        kind=column.kind,
+        source_schema=column.source_schema,
+        source_table=column.source_table,
+        source_column=column.source_column,
+        lookup_schema=None if inline else _cd_text(payload, "lookupSchema", required=True),
+        lookup_table=None if inline else _cd_text(payload, "lookupTable", required=True),
+        code_column=None if inline else _cd_text(payload, "codeColumn", required=True),
+        label_column=None if inline else _cd_text(payload, "labelColumn", required=True),
         scope_column=_cd_optional_text(payload, "scopeColumn"),
     )
 
 
-def _parse_confirmed_decode_selection(payload: dict[str, Any]) -> AkumaConfirmedDecodeSelection:
+def _valid_inline_value(value: object, limit: int) -> bool:
+    return (isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+            and len(value.encode("utf-8")) <= limit)
+
+
+def _valid_inline_dictionary(pairs: object) -> bool:
+    return isinstance(pairs, dict) and 1 <= len(pairs) <= 100 and all(
+        _valid_inline_value(key, 64) and _valid_inline_value(label, 128)
+        for key, label in pairs.items()
+    )
+
+
+def _already_confirmed(payload: dict[str, Any]) -> bool:
+    value = payload["alreadyConfirmed"]
+    if not isinstance(value, bool):
+        raise ValueError("alreadyConfirmed must be a boolean")
+    return value
+
+
+def _parse_suggestions(
+    result: dict[str, Any], target: AkumaConfirmedDecodeColumn | None
+) -> AkumaSuggestConfirmedDecodesResponse:
+    if target is None:
+        if result["mode"] != "discover" or len(result) != 3:
+            raise ValueError("expected discovery")
+        lookups = _confirmed_entries(result, "lookupCandidates")
+        inline = _confirmed_entries(result, "inlineCandidates")
+        if len(lookups) > 25 or len(inline) > 25:
+            raise ValueError("too many candidates")
+        lookup_candidates = []
+        for item in lookups:
+            column = _parse_confirmed_decode_column(item)
+            if item["reason"] not in ("foreign_key", "name_match"):
+                raise ValueError("invalid lookup reason")
+            lookup_candidates.append(AkumaSuggestedLookupCandidate(
+                source_schema=column.source_schema,
+                source_table=column.source_table,
+                source_column=column.source_column,
+                lookup_schema=_cd_text(item, "lookupSchema", required=True),
+                lookup_table=_cd_text(item, "lookupTable", required=True),
+                code_column=_cd_text(item, "codeColumn", required=True),
+                label_column=_cd_text(item, "labelColumn", required=True),
+                scope_column=(_cd_text(item, "scopeColumn", required=True)
+                              if "scopeColumn" in item else None),
+                reason=item["reason"],
+                already_confirmed=_already_confirmed(item),
+            ))
+        inline_candidates = []
+        for item in inline:
+            column = _parse_confirmed_decode_column(item)
+            estimate = _cd_int(item, "estimatedDistinct", minimum=0)
+            if estimate > 100:
+                raise ValueError("invalid distinct estimate")
+            inline_candidates.append(AkumaSuggestedInlineCandidate(
+                source_schema=column.source_schema,
+                source_table=column.source_table,
+                source_column=column.source_column,
+                source_type=_cd_text(item, "sourceType", required=True),
+                estimated_distinct=estimate,
+                already_confirmed=_already_confirmed(item),
+            ))
+        return AkumaSuggestConfirmedDecodesResponse(
+            mode="discover", lookup_candidates=lookup_candidates,
+            inline_candidates=inline_candidates,
+        )
+
+    codes = result["codes"]
+    if result["mode"] != "codes" or not isinstance(codes, list):
+        raise ValueError("expected codes")
+    if result["status"] == "refused":
+        if codes or len(result) != 4:
+            raise ValueError("invalid refusal")
+        return AkumaSuggestConfirmedDecodesResponse(
+            mode="codes", status="refused", codes=[],
+            refusal_reason=_cd_text(result, "refusalReason", required=True),
+        )
+    if (result["status"] != "ok" or len(result) != 8
+            or _parse_confirmed_decode_column(result) != target
+            or not 1 <= len(codes) <= 100
+            or not all(_valid_inline_value(code, 64) for code in codes)
+            or len(set(codes)) != len(codes)):
+        raise ValueError("invalid observed codes")
+    return AkumaSuggestConfirmedDecodesResponse(
+        mode="codes", status="ok", codes=codes, source_schema=target.source_schema,
+        source_table=target.source_table, source_column=target.source_column,
+        source_type=_cd_text(result, "sourceType", required=True),
+        already_confirmed=_already_confirmed(result),
+    )
+
+
+def _parse_confirmed_decode_selection(
+    payload: dict[str, Any], target: AkumaConfirmedDecodeTarget
+) -> AkumaConfirmedDecodeSelection:
     # categoryOrScope is required on the wire: a string, or null when scopeless.
     if "categoryOrScope" not in payload:
         raise ValueError("categoryOrScope is required")
@@ -1036,6 +1548,12 @@ def _parse_confirmed_decode_selection(payload: dict[str, Any]) -> AkumaConfirmed
         isinstance(code, str) and isinstance(label, str) for code, label in meanings.items()
     ):
         raise ValueError("codeToMeaning must map strings to strings")
+    if target.kind == "inline_dictionary" and (
+        payload["categoryOrScope"] is not None or not _valid_inline_dictionary(meanings)
+    ):
+        raise ValueError("invalid inline selection")
+    if target.kind != "inline_dictionary" and not 1 <= len(meanings) <= 250:
+        raise ValueError("lookup selection must contain 1–250 pairs")
     return AkumaConfirmedDecodeSelection(
         category_or_scope=_cd_optional_text(payload, "categoryOrScope"),
         code_to_meaning=dict(meanings),
@@ -1076,6 +1594,10 @@ def _parse_confirmed_decode_warning(payload: dict[str, Any]) -> AkumaConfirmedDe
     return AkumaConfirmedDecodeWarning(
         code=_cd_text(payload, "code", required=True),
         alternate_label_columns=columns,
+        unused_declared_code_count=(
+            _cd_int(payload, "unusedDeclaredCodeCount")
+            if "unusedDeclaredCodeCount" in payload else None
+        ),
         competing_scope_count=(
             _cd_int(payload, "competingScopeCount") if "competingScopeCount" in payload else None
         ),
@@ -1119,13 +1641,14 @@ def _parse_check_confirmed_decode(result: Any) -> AkumaCheckConfirmedDecodeRespo
         # A verdict this SDK version does not know is never confirmable and
         # carries only its checks and warnings; handle it generically.
         return AkumaCheckConfirmedDecodeResponse(verdict=verdict, checks=checks, warnings=warnings)
+    binding = _parse_confirmed_decode_target(_cd_required_object(result, "target"))
     return AkumaCheckConfirmedDecodeResponse(
         verdict=verdict, checks=checks, warnings=warnings,
-        target=_parse_confirmed_decode_target(_cd_required_object(result, "target")),
+        target=binding,
         verification_id=_cd_text(result, "verificationId", required=True),
         expires_at=_cd_text(result, "expiresAt", required=True),
         expected_active_version=_cd_int(result, "expectedActiveVersion", minimum=0),
-        preview=_parse_confirmed_decode_selection(_cd_required_object(result, "preview")),
+        preview=_parse_confirmed_decode_selection(_cd_required_object(result, "preview"), binding),
         digests=_parse_confirmed_decode_digests(_cd_required_object(result, "digests")),
     )
 
@@ -1157,10 +1680,88 @@ def _parse_confirmed_decode_mutation(result: Any) -> AkumaConfirmedDecodeMutatio
 
 
 def _parse_active_confirmed_decode(payload: dict[str, Any]) -> AkumaActiveConfirmedDecode:
+    target = _parse_confirmed_decode_target(_cd_required_object(payload, "target"))
     return AkumaActiveConfirmedDecode(
         id=_cd_text(payload, "id", required=True), version=_cd_int(payload, "version"),
         confirmed_at=_cd_text(payload, "confirmedAt", required=True),
-        target=_parse_confirmed_decode_target(_cd_required_object(payload, "target")),
-        selection=_parse_confirmed_decode_selection(_cd_required_object(payload, "selection")),
+        target=target,
+        selection=_parse_confirmed_decode_selection(
+            _cd_required_object(payload, "selection"), target
+        ),
         digests=_parse_confirmed_decode_digests(_cd_required_object(payload, "digests")),
     )
+
+
+class AsyncAkumaClient:
+    """Async source operations sharing the parent client's HTTP pool and settings."""
+
+    def __init__(self, client: AkumaClient) -> None:
+        self._client = client
+
+    async def list_curation(self, source_id: str) -> AkumaCurationResponse:
+        return await asyncio.to_thread(self._client.list_curation, source_id)
+
+    async def upsert_curation_rule(
+        self, source_id: str, request: AkumaCurationInput
+    ) -> AkumaCurationRule:
+        return await asyncio.to_thread(self._client.upsert_curation_rule, source_id, request)
+
+    async def delete_curation_rule(self, source_id: str, rule_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_curation_rule, source_id, rule_id)
+
+    async def list_saved_queries(self, source_id: str) -> AkumaSavedQueriesResponse:
+        return await asyncio.to_thread(self._client.list_saved_queries, source_id)
+
+    async def create_saved_query(
+        self, source_id: str, request: AkumaCreateSavedQueryRequest
+    ) -> AkumaSavedQuery:
+        return await asyncio.to_thread(self._client.create_saved_query, source_id, request)
+
+    async def update_saved_query(
+        self, source_id: str, query_id: str, request: AkumaUpdateSavedQueryRequest
+    ) -> AkumaSavedQuery:
+        return await asyncio.to_thread(
+            self._client.update_saved_query, source_id, query_id, request
+        )
+
+    async def delete_saved_query(self, source_id: str, query_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_saved_query, source_id, query_id)
+
+    async def verify_saved_query(
+        self, source_id: str, query_id: str, request: AkumaVerifySavedQueryRequest | None = None
+    ) -> AkumaSavedQuery:
+        return await asyncio.to_thread(
+            self._client.verify_saved_query, source_id, query_id, request
+        )
+
+    async def unverify_saved_query(self, source_id: str, query_id: str) -> AkumaSavedQuery:
+        return await asyncio.to_thread(self._client.unverify_saved_query, source_id, query_id)
+
+    async def run_saved_query(
+        self, source_id: str, query_id: str, request: AkumaRunSavedQueryRequest | None = None
+    ) -> AkumaSavedQueryRun:
+        return await asyncio.to_thread(self._client.run_saved_query, source_id, query_id, request)
+
+    async def list_alerts(self, source_id: str) -> AkumaAlertsResponse:
+        return await asyncio.to_thread(self._client.list_alerts, source_id)
+
+    async def create_alert(
+        self, source_id: str, request: AkumaCreateAlertRequest
+    ) -> AkumaAlertRule:
+        return await asyncio.to_thread(self._client.create_alert, source_id, request)
+
+    async def update_alert(
+        self, source_id: str, alert_id: str, request: AkumaUpdateAlertRequest
+    ) -> AkumaAlertRule:
+        return await asyncio.to_thread(self._client.update_alert, source_id, alert_id, request)
+
+    async def delete_alert(self, source_id: str, alert_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_alert, source_id, alert_id)
+
+    async def list_alert_events(self, source_id: str, alert_id: str) -> AkumaAlertEventsResponse:
+        return await asyncio.to_thread(self._client.list_alert_events, source_id, alert_id)
+
+    async def evaluate_alert(
+        self, source_id: str, alert_id: str, request: AkumaEvaluateAlertRequest | None = None
+    ) -> AkumaAlertEvent:
+        return await asyncio.to_thread(self._client.evaluate_alert, source_id, alert_id, request)

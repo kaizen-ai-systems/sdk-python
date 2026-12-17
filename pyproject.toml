@@ -1,19 +1,19 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "kaizen-sdk"
-version = "1.0.0"
+name = "kaizen-ai-sdk"
+version = "0.25.0"
 description = "Official Python SDK for Kaizen AI Systems - Akuma, Enzan, Sōzō"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Kaizen AI Systems", email = "dev@kaizenaisystems.com" }]
 keywords = ["kaizen", "akuma", "enzan", "sozo", "nl-to-sql", "gpu-cost", "synthetic-data", "ai", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -39,7 +39,9 @@ Issues = "https://github.com/kaizen-ai-systems/sdk-python/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["kaizen"]
-include = ["kaizen/py.typed"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/kaizen", "/tests", "/examples", "/LICENSE", "/README.md"]
 
 [tool.ruff]
 line-length = 100

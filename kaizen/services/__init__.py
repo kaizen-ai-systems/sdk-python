@@ -1,5 +1,5 @@
-from .akuma import AkumaClient
+from .akuma import AkumaClient, AsyncAkumaClient
 from .enzan import EnzanClient
 from .sozo import SozoClient
 
-__all__ = ["AkumaClient", "EnzanClient", "SozoClient"]
+__all__ = ["AkumaClient", "AsyncAkumaClient", "EnzanClient", "SozoClient"]

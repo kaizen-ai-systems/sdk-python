@@ -1,12 +1,26 @@
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9 and 3.10 use pytest's TOML reader.
+    import tomli as tomllib
+
 import httpx
 import pytest
 
-from kaizen import KaizenClient
+from kaizen import KaizenClient, __version__
 from kaizen.errors import KaizenError
+from kaizen.http import SDK_VERSION
+
+
+def test_version_matches_project_metadata():
+    with (Path(__file__).parents[1] / "pyproject.toml").open("rb") as project:
+        assert SDK_VERSION == __version__ == tomllib.load(project)["project"]["version"]
 
 
 def test_health_requires_object_response():
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["User-Agent"] == "kaizen-python/0.25.0"
         return httpx.Response(
             200,
             content=b"null",

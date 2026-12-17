@@ -4,9 +4,10 @@ from typing import Any
 
 import httpx
 
+from . import __version__
 from .errors import KaizenAuthError, KaizenError, KaizenRateLimitError
 
-SDK_VERSION = "1.0.0"
+SDK_VERSION = __version__
 
 
 class HttpClient:
@@ -38,6 +39,9 @@ class HttpClient:
     def post(self, path: str, data: dict[str, Any]) -> Any:
         return self._request("POST", path, data)
 
+    def delete_no_content(self, path: str) -> None:
+        self._request("DELETE", path, expect_no_content=True)
+
     def request(
         self,
         method: str,
@@ -53,6 +57,8 @@ class HttpClient:
         path: str,
         json_data: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        *,
+        expect_no_content: bool = False,
     ) -> Any:
         url = f"{self.base_url}{path}"
         headers = {"User-Agent": f"kaizen-python/{SDK_VERSION}"}
@@ -67,9 +73,18 @@ class HttpClient:
 
         try:
             response = self._client.request(method, url, headers=headers, json=json_data)
+            request_id = response.headers.get("X-Request-ID")
+            if expect_no_content and response.status_code < 400:
+                if response.status_code != 204 or response.content:
+                    raise KaizenError(
+                        "Expected HTTP 204 with an empty body",
+                        response.status_code,
+                        code="INVALID_RESPONSE",
+                        request_id=request_id,
+                    )
+                return None
             data = self._parse_json(response)
             error_data = data if isinstance(data, dict) else {"response": data}
-            request_id = response.headers.get("X-Request-ID")
             message = str(error_data.get("error") or "Request failed")
 
             if response.status_code == 401:

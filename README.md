@@ -1,10 +1,10 @@
-# kaizen-sdk
+# kaizen-ai-sdk
 
 Official Python SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
-`kaizen-sdk` is not yet published to PyPI, so `pip install kaizen-sdk` does not
+`kaizen-ai-sdk` is not yet published to PyPI, so `pip install kaizen-ai-sdk` does not
 work today. Install it from source instead, from a checkout of the public
 [`kaizen-ai-systems/sdk-python`](https://github.com/kaizen-ai-systems/sdk-python)
 repository (Python 3.9+):
@@ -17,7 +17,7 @@ pip install ./sdk-python
 pip install "./sdk-python[pandas]"
 ```
 
-The package installs as `kaizen-sdk` and imports as `kaizen`.
+The package installs as `kaizen-ai-sdk` and imports as `kaizen`.
 
 ## Quick Start
 
@@ -134,15 +134,45 @@ provenance and Kai confirmed meanings, and branch on `status`:
 `completed`, `needs_clarification` (answer with `consume_clarification`),
 `rejected`, or `abstained`. Treat any other status as not completed.
 
-### Kai v1: confirmed meanings (PostgreSQL)
+### Tenant scoping (PostgreSQL only) and unanswered questions
 
-Kai lets a source owner confirm what a coded column means by naming the lookup
-table that decodes it. The routes are off unless the Kaizen API has confirmed
+Use a database-backed owner key on your backend with tenant scoping enabled.
+This example assumes a connected source with a text `org_id` column. Set the
+policy once. Replacing or deleting it invalidates outstanding tokens. Mint a
+token for the authenticated organization when starting its session.
+
+```python
+from kaizen import AkumaTenantPolicyInput, AkumaTenantTokenRequest
+
+source_id = "your-source-uuid"
+akuma.upsert_tenant_policy(source_id, AkumaTenantPolicyInput(
+    mode="column_scope", tenant_column="org_id", tenant_value_type="text",
+))
+
+issued = akuma.mint_tenant_token(source_id, AkumaTenantTokenRequest(tenant_value="org_a"))
+report = akuma.list_unanswered_questions(source_id, scope="scoped")
+print(issued.expires_at, report.total_unanswered)
+```
+
+Use `get_tenant_policy` to read the policy and `delete_tenant_policy` to remove it.
+Pass `issued.token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
+process. It exposes only `akuma.query_interactive`. Completed queries can
+include a `tenantScope` receipt. Present no answer for `abstained`. The owner
+report withholds sample prompts for groups containing tenant events.
+
+### Kai v1: confirmed meanings (PostgreSQL and MySQL 8.0.17+)
+
+Kai lets a source owner confirm what a coded column means using a lookup table
+or an inline dictionary. The routes are off unless the Kaizen API has confirmed
 meanings enabled (otherwise they return 404) and require a dashboard-created
-DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
-100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
-lookup table in the checked scope counts (the whole table when no scope is
-given), including rows with a null code or label.
+DB-backed API key. Use a live PostgreSQL or MySQL 8.0.17+ source with full admission
+and at most 100 tables. For MySQL, use InnoDB base tables and supply database
+names in the schema fields in place of the example's `public`. A lookup can have up to 250 rows in the checked scope, including
+rows with a null code or label. Without a scope, the whole table counts.
+
+For an inline Check, set `kind` to `"inline_dictionary"` and supply `code_to_meaning`
+with 1–100 string pairs. Omit the lookup and scope fields. Every non-null
+source code must be covered. Review unused codes in the preview before confirming.
 
 ```python
 import uuid
@@ -206,7 +236,7 @@ for drift in listing.drifted:
     print(drift.id, drift.reason)
 ```
 
-`DataCompatible` means the lookup table fits the live data; it does not mean
+`DataCompatible` means the mapping fits the live data; it does not mean
 the meaning is the right one. Its `warnings` can name other label columns that
 also decode the column and count competing scopes (`rival_scan_passing`), or
 report that the competing-meaning scan did not finish (`rival_scan_incomplete`,

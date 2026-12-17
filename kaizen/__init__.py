@@ -5,6 +5,8 @@ Products: Akuma (NL→SQL) | Enzan (GPU Cost) | Sōzō (Synthetic Data)
 
 from __future__ import annotations
 
+__version__ = "0.25.0"
+
 from ._types import (
     AlertType,
     CorrelationType,
@@ -23,6 +25,10 @@ from .errors import (
 )
 from .models import (
     AkumaActiveConfirmedDecode,
+    AkumaAlertEvent,
+    AkumaAlertEventsResponse,
+    AkumaAlertRule,
+    AkumaAlertsResponse,
     AkumaCheckConfirmedDecodeRequest,
     AkumaCheckConfirmedDecodeResponse,
     AkumaColumn,
@@ -38,7 +44,13 @@ from .models import (
     AkumaConfirmedDecodeTarget,
     AkumaConfirmedDecodeWarning,
     AkumaConfirmedSemantic,
+    AkumaCreateAlertRequest,
     AkumaCreateMetricDefinitionResponse,
+    AkumaCreateSavedQueryRequest,
+    AkumaCurationInput,
+    AkumaCurationResponse,
+    AkumaCurationRule,
+    AkumaEvaluateAlertRequest,
     AkumaExplainResponse,
     AkumaForeignKey,
     AkumaForgetMetricDefinitionResponse,
@@ -60,10 +72,29 @@ from .models import (
     AkumaMetricRecipe,
     AkumaQueryResponse,
     AkumaRevokeConfirmedDecodeRequest,
+    AkumaRunSavedQueryRequest,
+    AkumaSavedQueriesResponse,
+    AkumaSavedQuery,
+    AkumaSavedQueryRun,
     AkumaSchemaResponse,
     AkumaSource,
     AkumaSourceMutationResponse,
+    AkumaSourcesResponse,
+    AkumaSourceTenantPolicy,
+    AkumaSuggestConfirmedDecodesRequest,
+    AkumaSuggestConfirmedDecodesResponse,
+    AkumaSuggestedInlineCandidate,
+    AkumaSuggestedLookupCandidate,
     AkumaTable,
+    AkumaTenantPolicyInput,
+    AkumaTenantScopeReceipt,
+    AkumaTenantTokenRequest,
+    AkumaTenantTokenResponse,
+    AkumaUnansweredQuestion,
+    AkumaUnansweredQuestionsResponse,
+    AkumaUpdateAlertRequest,
+    AkumaUpdateSavedQueryRequest,
+    AkumaVerifySavedQueryRequest,
     APICostSummary,
     EnzanAlert,
     EnzanAlertDelivery,
@@ -111,9 +142,7 @@ from .models import (
     SozoSchemaInfo,
     StatusWithIDResponse,
 )
-from .services import AkumaClient, EnzanClient, SozoClient
-
-__version__ = "1.0.0"
+from .services import AkumaClient, AsyncAkumaClient, EnzanClient, SozoClient
 
 _default_client = KaizenClient()
 
@@ -135,6 +164,24 @@ def set_base_url(url: str) -> None:
 
 
 __all__ = [
+    "AkumaAlertEvent",
+    "AkumaAlertEventsResponse",
+    "AkumaAlertRule",
+    "AkumaAlertsResponse",
+    "AkumaCreateAlertRequest",
+    "AkumaCreateSavedQueryRequest",
+    "AkumaCurationInput",
+    "AkumaCurationResponse",
+    "AkumaCurationRule",
+    "AkumaEvaluateAlertRequest",
+    "AkumaRunSavedQueryRequest",
+    "AkumaSavedQueriesResponse",
+    "AkumaSavedQuery",
+    "AkumaSavedQueryRun",
+    "AkumaUpdateAlertRequest",
+    "AkumaUpdateSavedQueryRequest",
+    "AkumaVerifySavedQueryRequest",
+
     "AkumaMetric",
     "AkumaMetricFilter",
     "AkumaMetricRecipe",
@@ -174,6 +221,7 @@ __all__ = [
     "APICostSummary",
     "AkumaColumn",
     "AkumaClient",
+    "AsyncAkumaClient",
     "AkumaExplainResponse",
     "AkumaForeignKey",
     "AkumaInteractiveQueryResponse",
@@ -181,7 +229,19 @@ __all__ = [
     "AkumaSchemaResponse",
     "AkumaSource",
     "AkumaSourceMutationResponse",
+    "AkumaSourcesResponse",
+    "AkumaSourceTenantPolicy",
+    "AkumaSuggestConfirmedDecodesRequest",
+    "AkumaSuggestConfirmedDecodesResponse",
+    "AkumaSuggestedInlineCandidate",
+    "AkumaSuggestedLookupCandidate",
     "AkumaTable",
+    "AkumaTenantPolicyInput",
+    "AkumaTenantScopeReceipt",
+    "AkumaTenantTokenRequest",
+    "AkumaTenantTokenResponse",
+    "AkumaUnansweredQuestion",
+    "AkumaUnansweredQuestionsResponse",
     "CorrelationType",
     "CreatableAlertType",
     "EnzanAlert",
