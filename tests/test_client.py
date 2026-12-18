@@ -20,7 +20,7 @@ def test_version_matches_project_metadata():
 
 def test_health_requires_object_response():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["User-Agent"] == "kaizen-python/0.25.0"
+        assert request.headers["User-Agent"] == "kaizen-python/0.25.1"
         return httpx.Response(
             200,
             content=b"null",

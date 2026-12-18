@@ -5,7 +5,7 @@ Products: Akuma (NL→SQL) | Enzan (GPU Cost) | Sōzō (Synthetic Data)
 
 from __future__ import annotations
 
-__version__ = "0.25.0"
+__version__ = "0.25.1"
 
 from ._types import (
     AlertType,

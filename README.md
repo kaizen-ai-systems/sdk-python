@@ -4,20 +4,35 @@ Official Python SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
-`kaizen-ai-sdk` is not yet published to PyPI, so `pip install kaizen-ai-sdk` does not
-work today. Install it from source instead, from a checkout of the public
+```bash
+pip install kaizen-ai-sdk
+
+# With pandas support (for to_dataframe)
+pip install "kaizen-ai-sdk[pandas]"
+```
+
+`kaizen-ai-sdk` is published on PyPI and requires Python 3.9 or later. The
+package installs as `kaizen-ai-sdk` and imports as `kaizen`. The source is open
+under the MIT license in the public
 [`kaizen-ai-systems/sdk-python`](https://github.com/kaizen-ai-systems/sdk-python)
-repository (Python 3.9+):
+repository.
+
+To install from source instead:
 
 ```bash
 git clone https://github.com/kaizen-ai-systems/sdk-python.git
 pip install ./sdk-python
-
-# With pandas support (for to_dataframe)
-pip install "./sdk-python[pandas]"
 ```
 
-The package installs as `kaizen-ai-sdk` and imports as `kaizen`.
+## Examples
+
+[Setup and run instructions](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/README.md) cover API keys, expected output and optional writes.
+For database examples, use an internet-reachable, read-only PostgreSQL or MySQL connection such as Neon, Supabase or RDS. Hosted Kaizen rejects `localhost` and `127.0.0.1`.
+
+- [GPU deal finder](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/gpu_deal_finder.py) ranks training-ready offers.
+- [Unanswered questions](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/unanswered_to_glossary.py) reviews groups and optionally saves a glossary label.
+- [Embedded Kai](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/embedded_multitenant_fastapi.py) scopes a backend handler to one tenant.
+- [SQL quickstart](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/quickstart.py) generates SQL without executing it.
 
 ## Quick Start
 
@@ -37,9 +52,9 @@ response = kaizen.akuma.query(
 )
 print(response.sql)
 
-# Enzan: cost summary
-summary = kaizen.enzan.summary(window="24h", group_by=["project", "model"])
-print(f"Total: ${summary.total.cost_usd:.2f}")
+# Enzan: spend per model
+spend = kaizen.enzan.costs_by_model(window="7d")
+print(spend.rows)
 
 # Sōzō: Synthetic Data
 data = kaizen.sozo.generate(schema_name="saas_customers_v1", records=1000, seed=42)
@@ -160,6 +175,16 @@ process. It exposes only `akuma.query_interactive`. Completed queries can
 include a `tenantScope` receipt. Present no answer for `abstained`. The owner
 report withholds sample prompts for groups containing tenant events.
 
+### Embedded Multi-Tenant Kai (End-to-End)
+
+[`examples/embedded_multitenant_fastapi.py`](https://github.com/kaizen-ai-systems/sdk-python/blob/main/examples/embedded_multitenant_fastapi.py)
+is a complete backend handler for a multi-tenant app. It takes the tenant from
+your server-side session, mints a five-minute `kzt_v1.` token for that tenant
+and queries with a client that holds only that token. It handles `completed`,
+`abstained`, `needs_clarification` and `rejected`, and returns an answer only
+for `completed` with a verified `tenant_scope` receipt. The handler needs no
+web framework. The file ends with an optional FastAPI route.
+
 ### Kai v1: confirmed meanings (PostgreSQL and MySQL 8.0.17+)
 
 Kai lets a source owner confirm what a coded column means using a lookup table
@@ -226,7 +251,13 @@ answer = akuma.query_interactive(
 if answer.status == "completed" and answer.result:
     print(answer.result.rows, answer.confirmed_semantics)
 elif answer.status == "abstained":
-    print("No answer:", answer.drifted_semantics)
+    print("No answer", answer.drifted_semantics)
+elif answer.status == "needs_clarification" and answer.clarification:
+    print(answer.clarification.question)
+elif answer.status == "rejected":
+    print("Question rejected.")
+else:
+    print("Unknown status. No answer shown.")
 
 # List the source's active and drifted confirmed meanings.
 listing = akuma.list_confirmed_decodes(source_id)
@@ -286,8 +317,6 @@ summary = enzan.summary(
     filters={"projects": ["fraud-api"]}
 )
 print(f"Total: ${summary.total.cost_usd:.2f}")
-for row in summary.rows:
-    print(f"  {row.project}: ${row.cost_usd:.2f}")
 
 by_model = enzan.costs_by_model(window="30d")
 for model_row in by_model.rows:
