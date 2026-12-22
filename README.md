@@ -149,12 +149,14 @@ provenance and Kai confirmed meanings, and branch on `status`:
 `completed`, `needs_clarification` (answer with `consume_clarification`),
 `rejected`, or `abstained`. Treat any other status as not completed.
 
-### Tenant scoping (PostgreSQL only) and unanswered questions
+### Tenant scoping and unanswered questions
 
 Use a database-backed owner key on your backend with tenant scoping enabled.
-This example assumes a connected source with a text `org_id` column. Set the
-policy once. Replacing or deleting it invalidates outstanding tokens. Mint a
-token for the authenticated organization when starting its session.
+This example assumes a PostgreSQL source with a text `org_id` column. Connected
+and manual PostgreSQL sources support policies, and so do manual MySQL sources,
+which also cover MariaDB. A connected MySQL source does not. Set the policy
+once. Replacing or deleting it invalidates outstanding tokens. Mint a token for
+the authenticated organization when starting its session.
 
 ```python
 from kaizen import AkumaTenantPolicyInput, AkumaTenantTokenRequest
@@ -174,6 +176,74 @@ Pass `issued.token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
 process. It exposes only `akuma.query_interactive`. Completed queries can
 include a `tenantScope` receipt. Present no answer for `abstained`. The owner
 report withholds sample prompts for groups containing tenant events.
+
+### Run Kai behind your VPC
+
+Register a manual source with `kai schema export`, using `--dialect postgres`,
+`--dialect mysql` or `--dialect mariadb`, and apply the tenant policy above. Use
+the authenticated session's tenant ID to mint a token and create a tenant-scoped
+Akuma client (`kai`). Pass its original reply directly to the runner. Never
+accept SQL or a receipt from the browser.
+
+```python
+reply = kai.query_interactive(dialect="postgres", prompt=prompt, mode="sql-only")
+rows = kai.execute_verified(
+    reply, conn, tenant_id=session_tenant_id,
+    timeout_ms=5000, rls_setting="app.current_tenant",
+)
+```
+
+Use an idle PostgreSQL DB-API connection. The runner commits or rolls back
+its transaction and leaves the connection open. For asyncpg or async psycopg,
+use `await kai.execute_verified_async(...)` or
+`await client.async_akuma.execute_verified(...)` with the same arguments.
+
+The runner requires completed SQL with a verified tenant receipt. It runs
+locally in a read-only transaction with a five-second default statement
+timeout. Omit the optional RLS setting unless your policies use it. The
+tenant ID must match the session that obtained the reply. The receipt
+contains no tenant value for the SDK to compare.
+
+The runner refuses SQL with any semicolon except one at the end, even inside
+a quoted string, and results with duplicate column names. If the receipt
+reports `rls_armed`, the RLS setting is required. It also refuses a
+psycopg or asyncpg connection with an open transaction.
+
+**MySQL and MariaDB.** Send `dialect="mysql"` for both. Pass an idle DB-API
+connection from PyMySQL, mysqlclient or MySQL Connector/Python. Open a
+mysqlclient connection with `multi_statements=False`, because the runner refuses
+its default. With aiomysql, use `execute_verified_async`. The reply's checker
+(`sql_parser_mysql`) selects the runner, so there is no dialect option.
+Requires MySQL 8.0+ or MariaDB 10.6+.
+
+- Neither server has row-level security, so an RLS setting is refused. The
+  isolation comes from Kaizen's proof of the SQL. Export the schema again after
+  you change a tenant column or replace a table with a view.
+- Text tenant values match byte for byte (`CAST('org_a' AS BINARY)`), so
+  `ORG_A` is another tenant. Text holds 1–128 ASCII letters, digits or `_.:@+-`,
+  UUIDs must be lowercase and integers positive.
+- The connection must be idle. An open transaction is refused and left as it
+  was. The runner restores the session's own query timeout afterwards. If it
+  cannot, it closes the connection.
+- The runner refuses the SQL modes `ORACLE`, `PIPES_AS_CONCAT` and
+  `HIGH_NOT_PRECEDENCE`, which change what the checked SQL means.
+- The statement timeout is `max_execution_time` or `max_statement_time`, and a
+  stricter one already on the session wins. MariaDB can exceed it while
+  planning a query, so set the driver's read timeout too.
+- Use a login that can only read, and no temporary table that hides an exported
+  one.
+
+```python
+import ssl
+import pymysql
+
+conn = pymysql.connect(
+    host="db.internal", user="kai_readonly", password=password,
+    ssl=ssl.create_default_context(),  # For a private CA, pass cafile="/path/to/ca.pem".
+)
+reply = kai.query_interactive(dialect="mysql", prompt=prompt, mode="sql-only")
+rows = kai.execute_verified(reply, conn, tenant_id=session_tenant_id)
+```
 
 ### Embedded Multi-Tenant Kai (End-to-End)
 

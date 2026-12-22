@@ -40,4 +40,4 @@ GPU prices are per instance per hour. Check freshness and the ranking reasons be
 
 Edit the proposed column and label to match your source. Run `APPLY_GLOSSARY=true python examples/unanswered_to_glossary.py` to save the label. The example skips an existing rule. Check the report again after a week.
 
-For embedded Kai, [set a PostgreSQL tenant policy](../README.md#tenant-scoping-postgresql-only-and-unanswered-questions). Call `ask_kai(tenant_id, prompt)` from your backend using the organization from a verified session. The function returns an HTTP status and a JSON-ready dictionary. Only `completed` with a verified `tenant_scope` receipt carries an answer. The optional FastAPI route is in the comments.
+For embedded Kai, [set a PostgreSQL tenant policy](../README.md#tenant-scoping-and-unanswered-questions). Call `ask_kai(tenant_id, prompt)` from your backend using the organization from a verified session. The function returns an HTTP status and a JSON-ready dictionary. Only `completed` with a verified `tenant_scope` receipt carries an answer. The optional FastAPI route is in the comments.

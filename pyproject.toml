@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kaizen-ai-sdk"
-version = "0.25.1"
+version = "0.26.0"
 description = "Official Python SDK for Kaizen AI Systems - Akuma, Enzan, Sōzō"
 readme = "README.md"
 license = "MIT"

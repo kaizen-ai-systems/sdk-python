@@ -1,9 +1,21 @@
+import asyncio
+import unittest
+from dataclasses import replace
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 from kaizen import AkumaSourcesResponse
 from kaizen.errors import KaizenError, KaizenValidationError
-from kaizen.models import Guardrails
-from kaizen.services.akuma import AkumaClient
+from kaizen.models import (
+    AkumaInteractiveQueryResponse,
+    AkumaQueryResponse,
+    AkumaTenantScopeReceipt,
+    Guardrails,
+)
+from kaizen.services.akuma import AkumaClient, AsyncAkumaClient
 from kaizen.services.enzan import EnzanClient
 from kaizen.services.sozo import SozoClient
 
@@ -1943,6 +1955,10 @@ def test_akuma_interactive_tenant_scope():
     assert _interactive({"status": "unmatched", "code": "no_match"}).code == "no_match"
     armed = {**receipt, "mode": "column_ast_and_rls", "rlsArmed": True}
     assert _interactive({**completed, "tenantScope": armed}).tenant_scope.rls_armed is True
+    mysql = {**receipt, "checker": "sql_parser_mysql"}
+    for mode in ("column_ast", "schema_per_tenant"):
+        scope = _interactive({**completed, "tenantScope": {**mysql, "mode": mode}}).tenant_scope
+        assert (scope.mode, scope.checker, scope.rls_armed) == (mode, "sql_parser_mysql", False)
     clarification = {
         "clarificationToken": "t", "question": "Which?", "expiresAt": _TENANT_NOW,
         "options": [{"id": "1", "label": "a"}, {"id": "2", "label": "b"}],
@@ -1954,12 +1970,17 @@ def test_akuma_interactive_tenant_scope():
         {**completed, "tenantScope": {**armed, "checker": "sql_parser_pg"}},
         {**completed, "tenantScope": {**armed, "mode": "column_ast"}},
         {**completed, "tenantScope": {**armed, "mode": "schema_per_tenant"}},
+        {**completed, "tenantScope": {**mysql, "rlsArmed": True}},
+        {**completed, "tenantScope": {**mysql, "mode": "column_ast_and_rls"}},
+        {**completed, "tenantScope": {**armed, "checker": "sql_parser_mysql"}},
+        {**completed, "tenantScope": {**mysql, "checker": "sql_parser_mysql+db_txn"}},
         {**refusal, "tenantScope": receipt}, {**refusal, "code": None}, {**refusal, "code": 1},
         {"status": "needs_clarification", "clarification": clarification, "tenantScope": receipt},
         {**completed, "tenantScope": None}, {**completed, "tenantScope": {}},
         *[{**completed, "tenantScope": {**receipt, **fields}} for fields in [
             {"mode": "other"}, {"checker": "other"}, {"verified": False}, {"verified": 1},
             {"rlsArmed": 0}, {"scopedTables": -1}, {"sharedReferenceTables": True},
+            {"unknown": 1},
         ]],
     ]:
         with pytest.raises(KaizenError) as exc:
@@ -2119,3 +2140,455 @@ async def test_akuma_source_operations(use_async):
         ("DELETE", saved + "/q"),
         ("DELETE", cur + "/c"),
     ]
+
+
+class ExecuteVerifiedTests(unittest.IsolatedAsyncioTestCase):
+    sql = "SELECT 1 AS id"
+    tenant = "  a'b "
+    timeout = "SELECT pg_catalog.set_config('statement_timeout', %s, true)"
+    rls = "SELECT pg_catalog.set_config(%s, %s, true)"
+
+    def setUp(self):
+        self.client = AkumaClient(FakeHttp({}))
+        self.scope = AkumaTenantScopeReceipt("column_ast", True, 1, 0, False, "sql_parser_pg")
+        self.reply = AkumaInteractiveQueryResponse(
+            # One terminator and outer whitespace are dropped before execution.
+            "completed", result=AkumaQueryResponse(f" {self.sql} ;\n"), tenant_scope=self.scope
+        )
+
+    def dbapi(self, autocommit, asynchronous=False, fail=False):
+        calls = []
+
+        def execute(*args):
+            calls.append(args)
+            if fail and args[0] == self.sql:
+                raise ValueError("query failed")
+            if args[0] in ("ROLLBACK", "rollback"):
+                raise RuntimeError("rollback failed")
+
+        def method(fn):
+            return AsyncMock(side_effect=fn) if asynchronous else fn
+
+        cur = SimpleNamespace(
+            description=[("id",)],
+            execute=method(execute),
+            fetchall=method(lambda: [(1,), {"id": 2}]),
+            close=method(lambda: calls.append(("close",))),
+        )
+        conn = SimpleNamespace(
+            autocommit=autocommit,
+            cursor=lambda: cur,
+            commit=method(lambda: execute("commit")),
+            rollback=method(lambda: execute("rollback")),
+        )
+        return conn, calls
+
+    async def test_dbapi(self):
+        for asynchronous in (False, True):
+            for auto in (False, True):
+                for fail in (False, True):
+                    with self.subTest(asynchronous=asynchronous, autocommit=auto, fail=fail):
+                        conn, calls = self.dbapi(auto, asynchronous, fail)
+                        if asynchronous and auto:
+                            conn.cursor = AsyncMock(return_value=conn.cursor())
+                        options = {"tenant_id": self.tenant}
+                        expected = [("BEGIN READ ONLY" if auto else "SET TRANSACTION READ ONLY",)]
+                        if auto:
+                            options.update(rls_setting="app.tenant", timeout_ms=2111)
+                            expected.extend([
+                                (self.timeout, ("2111ms",)),
+                                (self.rls, ("app.tenant", self.tenant)),
+                            ])
+                        else:
+                            expected.append((self.timeout, ("5000ms",)))
+
+                        async def run():
+                            if asynchronous:
+                                return await self.client.execute_verified_async(
+                                    self.reply, conn, **options
+                                )
+                            return self.client.execute_verified(self.reply, conn, **options)
+
+                        if fail:
+                            with self.assertRaisesRegex(ValueError, "query failed"):
+                                await run()
+                            end = "ROLLBACK" if auto else "rollback"
+                        else:
+                            self.assertEqual(await run(), [{"id": 1}, {"id": 2}])
+                            end = "COMMIT" if auto else "commit"
+                        self.assertEqual(calls, expected + [(self.sql,), (end,), ("close",)])
+
+    async def test_asyncpg(self):
+        calls = []
+
+        class Transaction:
+            async def __aenter__(self):
+                calls.append("begin")
+
+            async def __aexit__(self, kind, exc, tb):
+                if exc:
+                    calls.append("rollback")
+                    raise RuntimeError("rollback failed")
+                calls.append("commit")
+
+        conn = SimpleNamespace(
+            transaction=Mock(return_value=Transaction()),
+            execute=AsyncMock(side_effect=lambda *args: calls.append(args)),
+            fetch=AsyncMock(side_effect=lambda sql: calls.append(sql) or [{"id": 1}]),
+            is_in_transaction=lambda: False,
+        )
+        client = AsyncAkumaClient(self.client)
+        scope = replace(self.scope, mode="schema_per_tenant", scoped_tables=0,
+                        shared_reference_tables=1)
+        rows = await client.execute_verified(
+            replace(self.reply, tenant_scope=scope), conn, tenant_id=self.tenant,
+            rls_setting="app.tenant", timeout_ms=300000,
+        )
+        self.assertEqual(rows, [{"id": 1}])
+        conn.transaction.assert_called_once_with(readonly=True)
+        self.assertEqual(calls, [
+            "begin", ("SELECT pg_catalog.set_config('statement_timeout', $1, true)", "300000ms"),
+            ("SELECT pg_catalog.set_config($1, $2, true)", "app.tenant", self.tenant),
+            self.sql, "commit",
+        ])
+        conn.fetch.side_effect = ValueError("query failed")
+        with self.assertRaisesRegex(ValueError, "query failed"):
+            await client.execute_verified(self.reply, conn, tenant_id=self.tenant)
+        self.assertEqual(calls[-1], "rollback")
+        # asyncpg.Record.keys() yields every column name, including repeats.
+        record = SimpleNamespace(keys=lambda: iter(["id", "id"]))
+        conn.fetch.side_effect = None
+        conn.fetch.return_value = [record]
+        with self.assertRaisesRegex(KaizenError, "duplicate column") as error:
+            await client.execute_verified(self.reply, conn, tenant_id=self.tenant)
+        self.assertEqual(error.exception.code, "INVALID_RESPONSE")
+        self.assertEqual(calls[-1], "rollback")
+
+    async def run_dbapi(self, conn, asynchronous):
+        if asynchronous:
+            return await self.client.execute_verified_async(
+                self.reply, conn, tenant_id=self.tenant
+            )
+        return self.client.execute_verified(self.reply, conn, tenant_id=self.tenant)
+
+    async def test_requires_idle_connection(self):
+        def psycopg2_status(conn, status):
+            conn.get_transaction_status = lambda: status
+
+        def psycopg3_status(conn, status):
+            conn.info = SimpleNamespace(transaction_status=status)
+
+        for asynchronous in (False, True):
+            for expose in (psycopg2_status, psycopg3_status):
+                for status in range(5):
+                    with self.subTest(asynchronous=asynchronous, expose=expose, status=status):
+                        conn, calls = self.dbapi(False, asynchronous)
+                        expose(conn, status)
+                        if status == 0:
+                            self.assertEqual(
+                                await self.run_dbapi(conn, asynchronous), [{"id": 1}, {"id": 2}]
+                            )
+                            continue
+                        with self.assertRaisesRegex(KaizenError, "must be idle") as error:
+                            await self.run_dbapi(conn, asynchronous)
+                        self.assertEqual(error.exception.code, "INVALID_REQUEST")
+                        self.assertEqual(calls, [])
+
+        conn = SimpleNamespace(
+            transaction=Mock(), fetch=AsyncMock(), is_in_transaction=lambda: True
+        )
+        with self.assertRaisesRegex(KaizenError, "must be idle") as error:
+            await self.run_dbapi(conn, True)
+        self.assertEqual(error.exception.code, "INVALID_REQUEST")
+        conn.transaction.assert_not_called()
+
+    async def test_duplicate_columns(self):
+        for asynchronous in (False, True):
+            for auto in (False, True):
+                with self.subTest(asynchronous=asynchronous, autocommit=auto):
+                    conn, calls = self.dbapi(auto, asynchronous)
+                    # Mapping rows have already dropped the first value.
+                    conn.cursor().description = [("id",), ("total",), ("id",)]
+                    with self.assertRaisesRegex(KaizenError, "duplicate column") as error:
+                        await self.run_dbapi(conn, asynchronous)
+                    self.assertEqual(error.exception.code, "INVALID_RESPONSE")
+                    self.assertEqual(
+                        calls[-2:], [("ROLLBACK" if auto else "rollback",), ("close",)]
+                    )
+
+    async def test_close_failure(self):
+        for asynchronous in (False, True):
+            for fail in (False, True):
+                with self.subTest(asynchronous=asynchronous, fail=fail):
+                    conn, calls = self.dbapi(False, asynchronous, fail)
+                    failing = AsyncMock if asynchronous else Mock
+                    conn.cursor().close = failing(side_effect=RuntimeError("close failed"))
+                    # Only a successful run reports the cleanup failure.
+                    error = (ValueError, "query failed") if fail else (RuntimeError, "close failed")
+                    with self.assertRaisesRegex(*error):
+                        await self.run_dbapi(conn, asynchronous)
+                    self.assertEqual(calls[-1], ("rollback" if fail else "commit",))
+
+    async def test_invalid_before_connecting(self):
+        bad = [None, replace(self.reply, code="error"), replace(self.reply, result=None),
+               replace(self.reply, tenant_scope=None)]
+        for status in ("abstained", "rejected", "needs_clarification", "future"):
+            bad.append(replace(self.reply, status=status))
+        for sql in ("", "  ", None, 1, ";", self.sql + ";;", self.sql + "; ;",
+                    "COMMIT; DELETE FROM invoices", "COMMIT; DELETE FROM invoices;",
+                    "SELECT ';' AS id"):
+            bad.append(replace(self.reply, result=AkumaQueryResponse(sql)))
+        bad.append(replace(self.reply, result=AkumaQueryResponse(self.sql, error="bad")))
+        for field, values in {
+            "mode": ["bad", "column_ast_and_rls"], "verified": [False, 1],
+            "checker": ["bad"], "rls_armed": [True, 0], "scoped_tables": [-1, 0, True, 1.5],
+            "shared_reference_tables": [-1, False, 1.1],
+        }.items():
+            for value in values:
+                scope = replace(self.scope, **{field: value})
+                bad.append(replace(self.reply, tenant_scope=scope))
+        armed = replace(self.scope, mode="column_ast_and_rls", rls_armed=True,
+                        checker="sql_parser_pg+db_txn")
+        armed_reply = replace(self.reply, tenant_scope=armed)
+        cases = [(reply, {"tenant_id": self.tenant}) for reply in [*bad, armed_reply]]
+        cases.append((armed_reply, {"tenant_id": self.tenant, "rls_setting": ""}))
+        for field, values in {
+            "tenant_id": ["", " ", "a\0b", 1, None],
+            "timeout_ms": [True, 0, -1, 1.5, float("nan"), float("inf"), 300001],
+            "rls_setting": ["app.x';--", "a.b\n", "a", "A.b", "a." + "t" * 64, False],
+        }.items():
+            for value in values:
+                cases.append((self.reply, {"tenant_id": self.tenant, field: value}))
+        for reply, options in cases:
+            for asynchronous in (False, True):
+                with self.subTest(reply=reply, options=options, asynchronous=asynchronous):
+                    with self.assertRaises(KaizenError) as error:
+                        if asynchronous:
+                            await self.client.execute_verified_async(reply, object(), **options)
+                        else:
+                            self.client.execute_verified(reply, object(), **options)
+                    self.assertEqual(error.exception.code, "INVALID_REQUEST")
+
+
+class ExecuteVerifiedMySQLTests(unittest.IsolatedAsyncioTestCase):
+    sql = "SELECT i.id FROM `billing`.`invoices` i WHERE i.tenant_id = CAST('a--b#\"@%s' AS BINARY)"
+
+    def setUp(self):
+        self.client = AkumaClient(FakeHttp({}))
+        self.scope = AkumaTenantScopeReceipt("column_ast", True, 1, 0, False, "sql_parser_mysql")
+        self.reply = AkumaInteractiveQueryResponse(
+            "completed", result=AkumaQueryResponse(f" {self.sql} ;\n"), tenant_scope=self.scope
+        )
+
+    def connect(self, version="8.0.46", saved=0, failures=None, asynchronous=False,
+                mode="ANSI_QUOTES,IGNORE_SPACE,NO_BACKSLASH_ESCAPES", charset="utf8mb4",
+                connection=None, columns=("id",)):
+        """A driver connection. fetchall() fails without a result set, as Connector/Python does."""
+        calls = []
+        cur = SimpleNamespace(description=None)
+
+        def execute(*args):
+            calls.append(args[0] if len(args) == 1 else args)
+            cur.description = None
+            if failures and args[0] in failures:
+                raise failures[args[0]]
+            if args[0].startswith("SELECT"):
+                names = {"SELECT VERSION()": ["v"], self.sql: columns}.get(
+                    args[0], ["m", "c", "n", "t"]
+                )
+                cur.description = [(name, None) for name in names]
+
+        def fetchall():
+            if cur.description is None:
+                raise AssertionError("no result set")
+            return [{
+                "SELECT VERSION()": (version,), self.sql: {"id": 1},
+            }.get(calls[-1], (mode, charset, connection or charset, saved))]
+
+        def method(fn):
+            return AsyncMock(side_effect=fn) if asynchronous else fn
+
+        cur.execute, cur.fetchall = method(execute), method(fetchall)
+        cur.close = method(lambda: calls.append("close cursor"))
+        # On PyMySQL and mysqlclient, autocommit is a method.
+        conn = SimpleNamespace(
+            cursor=lambda: cur, autocommit=Mock(), commit=Mock(), rollback=Mock(),
+            close=lambda: calls.append("close"), get_transaction_status=lambda: True,  # aiomysql
+        )
+        return conn, calls
+
+    def sequence(self, name, limit, restored):
+        return [
+            "SELECT VERSION()",
+            "SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection,"
+            f" @@session.{name}",
+            "SET TRANSACTION READ ONLY", "START TRANSACTION READ ONLY",
+            f"SET SESSION {name} = {limit}", self.sql, "ROLLBACK",
+            f"SET SESSION {name} = {restored}", "close cursor",
+        ]
+
+    async def run_reply(self, conn, asynchronous=False, reply=None, **options):
+        options = {"tenant_id": "a--b", **options}
+        if asynchronous:
+            return await AsyncAkumaClient(self.client).execute_verified(
+                reply or self.reply, conn, **options
+            )
+        return self.client.execute_verified(reply or self.reply, conn, **options)
+
+    async def test_sequence(self):
+        mysql, maria = "max_execution_time", "max_statement_time"
+        for version, saved, timeout_ms, name, limit, restored in [
+            ("8.0.46", 0, 5000, mysql, "5000", "0"),
+            (b"8.4.3", b"900", 1234, mysql, "900", "900"),
+            ("8.0.mysql_aurora.3.08.0", 60000, 1234, mysql, "1234", "60000"),
+            ("9.1.0", "4294967295", 300000, mysql, "300000", "4294967295"),
+            ("11.4.14-MariaDB-log", 0.0, 5000, maria, "5.000", "0.000000"),
+            ("10.6.20-MariaDB", 0.000001, 1, maria, "0.000001", "0.000001"),
+            ("5.5.5-10.11.6-MariaDB", Decimal("30.500000"), 1234, maria, "1.234", "30.500000"),
+        ]:
+            for asynchronous in (False, True):
+                with self.subTest(version=version, asynchronous=asynchronous):
+                    conn, calls = self.connect(version, saved, asynchronous=asynchronous)
+                    if asynchronous:
+                        conn.cursor = AsyncMock(return_value=conn.cursor())
+                    rows = await self.run_reply(conn, asynchronous, timeout_ms=timeout_ms,
+                                                rls_setting="" if asynchronous else None)
+                    self.assertEqual(rows, [{"id": 1}])
+                    self.assertEqual(calls, self.sequence(name, limit, restored))
+                    for unused in (conn.autocommit, conn.commit, conn.rollback):
+                        unused.assert_not_called()
+
+    async def test_cleanup(self):
+        failed, cleanup = ValueError("query failed"), RuntimeError("cleanup failed")
+        restore = "SET SESSION max_execution_time = 0"
+        for failures, error, closed in [
+            ({self.sql: failed}, failed, False),
+            ({"START TRANSACTION READ ONLY": failed}, failed, False),
+            ({"SET SESSION max_execution_time = 5000": failed}, failed, False),
+            ({"SET TRANSACTION READ ONLY": failed}, failed, True),
+            ({self.sql: failed, "ROLLBACK": cleanup}, failed, True),
+            ({self.sql: failed, restore: cleanup}, failed, True),
+            ({"ROLLBACK": cleanup}, cleanup, True),
+            ({restore: cleanup}, cleanup, True),
+            # A half-read reply makes any further statement unsafe.
+            ({self.sql: KeyboardInterrupt()}, None, True),
+            ({"SELECT VERSION()": asyncio.CancelledError()}, None, True),
+            ({self.sql: failed, "ROLLBACK": asyncio.CancelledError()}, None, True),
+        ]:
+            for asynchronous in (False, True):
+                with self.subTest(failures=failures, asynchronous=asynchronous):
+                    conn, calls = self.connect(failures=failures, asynchronous=asynchronous)
+                    want = error or list(failures.values())[-1]
+                    with self.assertRaises(type(want)) as raised:
+                        # A task would turn KeyboardInterrupt into a loop exit.
+                        await self.run_reply(conn, asynchronous)
+                    self.assertIs(raised.exception, want)
+                    self.assertEqual(calls[-1], "close cursor")
+                    self.assertEqual("close" in calls, closed)
+                    if not closed:
+                        self.assertEqual(calls[-3:-1], ["ROLLBACK", restore])
+
+    async def test_discards_pooled_connections(self):
+        for names, used in [
+            (("invalidate", "disconnect", "close"), "invalidate"),
+            (("disconnect", "close"), "disconnect"),
+        ]:
+            conn, calls = self.connect(failures={"ROLLBACK": RuntimeError("cleanup failed")})
+            for name in names:
+                setattr(conn, name, Mock(side_effect=RuntimeError("close failed")))
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await self.run_reply(conn)
+            self.assertEqual([n for n in names if getattr(conn, n).called], [used])
+
+    async def test_open_transaction_is_untouched(self):
+        by_errno = ValueError("in progress")
+        by_errno.errno = 1568
+        for error in (ValueError(1568, "in progress"), by_errno):
+            for asynchronous in (False, True):
+                conn, calls = self.connect(
+                    failures={"SET TRANSACTION READ ONLY": error}, asynchronous=asynchronous
+                )
+                with self.assertRaisesRegex(KaizenError, "must be idle") as raised:
+                    await self.run_reply(conn, asynchronous)
+                self.assertEqual(raised.exception.code, "INVALID_REQUEST")
+                self.assertEqual(calls[-2:], ["SET TRANSACTION READ ONLY", "close cursor"])
+
+    async def test_refuses_server_and_session(self):
+        accented = replace(self.reply, result=AkumaQueryResponse("SELECT id FROM t WHERE n = 'é'"))
+        for options, reply in [
+            *[({"version": v}, None) for v in
+              ("", None, "5.7.44", "10.5.27-MariaDB", "PostgreSQL 16.4 on aarch64")],
+            *[({"saved": v}, None) for v in (-1, None, "", 0.5, "0; DROP TABLE t", "99999999999")],
+            *[({"version": "11.4.14-MariaDB", "saved": v}, None) for v in (-1, "", "1e-7", "٣")],
+            *[({"version": "11.4.14-MariaDB", "mode": m}, None) for m in
+              ("ANSI_QUOTES,ORACLE", "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI", "high_not_precedence")],
+            ({"charset": "latin1"}, accented),
+            ({"charset": "latin1", "connection": "utf8mb4"}, accented),
+            ({"charset": "utf8mb4", "connection": "latin1"}, accented),
+        ]:
+            with self.subTest(options=options):
+                conn, calls = self.connect(**options)
+                with self.assertRaises(KaizenError) as raised:
+                    await self.run_reply(conn, reply=reply)
+                self.assertEqual(raised.exception.code, "INVALID_REQUEST")
+                self.assertFalse([c for c in calls if c.startswith(("SET", "START", "ROLLBACK"))])
+                self.assertNotIn("close", calls)
+
+    async def test_accepts_not_equal_and_literal_operators(self):
+        self.sql = "SELECT id FROM t WHERE name != 'é || && !'"
+        conn, _ = self.connect()
+        reply = replace(self.reply, result=AkumaQueryResponse(self.sql))
+        self.assertEqual(await self.run_reply(conn, reply=reply), [{"id": 1}])
+
+    async def test_refuses_multiple_statements(self):
+        for flag, asynchronous, refused in [
+            (1 << 16, False, True), (1 << 16 | 1 << 17, False, True), (1 << 17, False, False),
+            ("65536", False, False),
+            # aiomysql always sets it.
+            (1 << 16, True, False),
+        ]:
+            with self.subTest(flag=flag, asynchronous=asynchronous):
+                conn, calls = self.connect(asynchronous=asynchronous)
+                conn.client_flag = flag
+                if refused:
+                    with self.assertRaisesRegex(KaizenError, "multi_statements=False"):
+                        await self.run_reply(conn, asynchronous)
+                    self.assertEqual(calls, [])
+                else:
+                    self.assertEqual(await self.run_reply(conn, asynchronous), [{"id": 1}])
+
+    async def test_refuses_result_shape(self):
+        # MySQL allows SELECT 1 AS id, 2 AS id, which a dict cannot hold.
+        for columns in (("id", "id"), ()):
+            for asynchronous in (False, True):
+                conn, calls = self.connect(columns=columns, asynchronous=asynchronous)
+                with self.assertRaises(KaizenError) as raised:
+                    await self.run_reply(conn, asynchronous)
+                self.assertEqual(raised.exception.code, "INVALID_RESPONSE")
+                self.assertEqual(calls[-3:-1], ["ROLLBACK", "SET SESSION max_execution_time = 0"])
+
+    async def test_invalid_before_any_statement(self):
+        cases = [(replace(self.reply, result=AkumaQueryResponse(sql)), {}) for sql in (
+            "SELECT 1 -- x", "SELECT 1 # x", "SELECT /*! 1 */ 1", "SELECT 1 /*M! + 1 */",
+            'SELECT "a"', "SELECT 'a\\' AS id", "SELECT 'a", "SELECT `a", "SELECT `a#b`",
+            "SELECT 1; SELECT 2", "SELECT ';'",
+            "SELECT 1 || 2", "SELECT 1 && 2", "SELECT !1", "SELECT 1 !", "SELECT 1 ! = 2",
+        )]
+        for fields in ({"rls_armed": True}, {"mode": "column_ast_and_rls", "rls_armed": True},
+                       {"checker": "sql_parser_mysql+db_txn"}, {"scoped_tables": 0}):
+            cases.append((replace(self.reply, tenant_scope=replace(self.scope, **fields)), {}))
+        cases += [(self.reply, options) for options in
+                  ({"rls_setting": "app.tenant"}, {"tenant_id": " "}, {"timeout_ms": 0})]
+        for asynchronous in (False, True):
+            conn, calls = self.connect(asynchronous=asynchronous)
+            for reply, options in cases:
+                with self.subTest(reply=reply, options=options):
+                    with self.assertRaises(KaizenError) as raised:
+                        await self.run_reply(conn, asynchronous, reply, **options)
+                    self.assertEqual(raised.exception.code, "INVALID_REQUEST")
+            # psycopg opens a transaction for any statement, even SELECT VERSION().
+            for fields in ({"info": SimpleNamespace(transaction_status=0)}, {"cursor": None}):
+                other = SimpleNamespace(**{**vars(conn), **fields})
+                with self.assertRaisesRegex(KaizenError, "Expected a MySQL connection"):
+                    await self.run_reply(other, asynchronous)
+            self.assertEqual(calls, [])

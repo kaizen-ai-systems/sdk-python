@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import suppress
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -117,6 +121,121 @@ class AkumaClient:
         result = self._http.post("/v1/akuma/query", payload)
 
         return self._parse_query_response(result)
+
+    def execute_verified(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+    ) -> list[dict[str, Any]]:
+        """Run an original tenant-scoped reply on an idle DB-API connection.
+
+        The reply's checker selects PostgreSQL, or MySQL and MariaDB.
+        """
+        sql = _verified_sql(reply, tenant_id, rls_setting, timeout_ms)
+        if _is_mysql(reply):
+            return _run_mysql(conn, sql, timeout_ms)
+        _require_idle(conn, "execute_verified")
+        autocommit = bool(getattr(conn, "autocommit", False))
+        cur = conn.cursor()
+        try:
+            cur.execute("BEGIN READ ONLY" if autocommit else "SET TRANSACTION READ ONLY")
+            cur.execute(_DBAPI_TIMEOUT, (f"{timeout_ms}ms",))
+            if rls_setting:
+                cur.execute(_DBAPI_RLS, (rls_setting, tenant_id))
+            cur.execute(sql)
+            rows = _dict_rows(cur, cur.fetchall())
+            if autocommit:
+                cur.execute("COMMIT")
+            else:
+                conn.commit()
+        except BaseException:
+            # Cleanup failures must not replace the error that caused them.
+            with suppress(BaseException):
+                if autocommit:
+                    cur.execute("ROLLBACK")
+                else:
+                    conn.rollback()
+            with suppress(BaseException):
+                cur.close()
+            raise
+        cur.close()
+        return rows
+
+    async def execute_verified_async(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+    ) -> list[dict[str, Any]]:
+        """Run on an idle asyncpg or psycopg async connection, or on aiomysql
+        for a MySQL or MariaDB reply."""
+        sql = _verified_sql(reply, tenant_id, rls_setting, timeout_ms)
+        if _is_mysql(reply):
+            return await _run_mysql_async(conn, sql, timeout_ms)
+        if callable(getattr(conn, "fetch", None)) and callable(getattr(conn, "transaction", None)):
+            in_transaction = getattr(conn, "is_in_transaction", None)
+            if callable(in_transaction) and in_transaction():
+                raise _not_idle("execute_verified_async")
+            original = None
+            try:
+                async with conn.transaction(readonly=True):
+                    try:
+                        await conn.execute(
+                            "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
+                            f"{timeout_ms}ms",
+                        )
+                        if rls_setting:
+                            await conn.execute(
+                                "SELECT pg_catalog.set_config($1, $2, true)", rls_setting, tenant_id
+                            )
+                        records = await conn.fetch(sql)
+                        if records:
+                            # Record.keys() repeats a duplicate name. dict() drops it.
+                            _unique_columns(records[0].keys())
+                        return [dict(record) for record in records]
+                    except BaseException as exc:
+                        original = exc
+                        raise
+            except BaseException:
+                # A failing transaction.__aexit__ must not replace the query error.
+                if original is not None:
+                    raise original
+                raise
+
+        _require_idle(conn, "execute_verified_async")
+        autocommit = bool(getattr(conn, "autocommit", False))
+        cur = conn.cursor()
+        if inspect.isawaitable(cur):
+            cur = await cur
+        try:
+            await cur.execute("BEGIN READ ONLY" if autocommit else "SET TRANSACTION READ ONLY")
+            await cur.execute(_DBAPI_TIMEOUT, (f"{timeout_ms}ms",))
+            if rls_setting:
+                await cur.execute(_DBAPI_RLS, (rls_setting, tenant_id))
+            await cur.execute(sql)
+            rows = _dict_rows(cur, await cur.fetchall())
+            if autocommit:
+                await cur.execute("COMMIT")
+            else:
+                await conn.commit()
+        except BaseException:
+            with suppress(BaseException):
+                if autocommit:
+                    await cur.execute("ROLLBACK")
+                else:
+                    await conn.rollback()
+            with suppress(BaseException):
+                await cur.close()
+            raise
+        await cur.close()
+        return rows
 
     def query_interactive(
         self,
@@ -1247,25 +1366,338 @@ def _parse_unanswered_question(q: dict[str, Any]) -> AkumaUnansweredQuestion:
     )
 
 
-def _parse_tenant_scope(value: Any) -> AkumaTenantScopeReceipt:
+_DBAPI_TIMEOUT = "SELECT pg_catalog.set_config('statement_timeout', %s, true)"
+_DBAPI_RLS = "SELECT pg_catalog.set_config(%s, %s, true)"
+
+
+def _not_idle(method: str) -> KaizenError:
+    return KaizenError(f"connection must be idle before {method}", code="INVALID_REQUEST")
+
+
+def _require_idle(conn: Any, method: str) -> None:
+    """Refuse an open transaction, which the runner would commit or roll back.
+
+    psycopg2 and psycopg 3 report libpq's status, where 0 is idle. Other
+    drivers may expose neither attribute.
+    """
+    status = getattr(conn, "get_transaction_status", None)
+    if callable(status):
+        current = status()
+    else:
+        current = getattr(getattr(conn, "info", None), "transaction_status", None)
+    if current is not None and int(current) != 0:
+        raise _not_idle(method)
+
+
+def _unique_columns(names: Iterable[str]) -> list[str]:
+    columns = list(names)
+    if len(columns) != len(set(columns)):
+        raise KaizenError("Query returned duplicate column names", code="INVALID_RESPONSE")
+    return columns
+
+
+def _dict_rows(cur: Any, rows: Any) -> list[dict[str, Any]]:
+    # Check the description, because a mapping row has already lost duplicates.
+    columns = _unique_columns(col[0] for col in cur.description)
+    return [
+        dict(row) if isinstance(row, Mapping) else dict(zip(columns, row)) for row in rows
+    ]
+
+
+def _single_statement(text: str) -> str:
+    """Strip one terminator and refuse any other semicolon, even in a literal.
+
+    Drivers using the simple query protocol run every statement in the text, so
+    a second one could end the read-only transaction.
+    """
+    sql = text.strip().removesuffix(";").strip()
+    if not sql or ";" in sql:
+        raise KaizenError("Expected exactly one SQL statement", code="INVALID_REQUEST")
+    return sql
+
+
+def _verified_sql(
+    reply: AkumaInteractiveQueryResponse, tenant_id: str, rls_setting: str | None, timeout_ms: int
+) -> str:
     if (
-        not isinstance(value, dict)
-        or value.get("verified") is not True
-        or value.get("mode") not in ("column_ast", "column_ast_and_rls", "schema_per_tenant")
-        or value.get("checker") not in ("sql_parser_pg", "sql_parser_pg+db_txn")
-        or not isinstance(value.get("rlsArmed"), bool)
-        or value["rlsArmed"] != (value["mode"] == "column_ast_and_rls")
-        or (value["rlsArmed"] and value["checker"] != "sql_parser_pg+db_txn")
+        not isinstance(reply, AkumaInteractiveQueryResponse)
+        or reply.status != "completed"
+        or reply.code not in (None, "")
+        or not isinstance(reply.result, AkumaQueryResponse)
+        or reply.result.error not in (None, "")
+        or not _tenant_text(reply.result.sql)
+        or not isinstance(reply.tenant_scope, AkumaTenantScopeReceipt)
+        or not _valid_scope(reply.tenant_scope)
+        or not (reply.tenant_scope.scoped_tables or reply.tenant_scope.shared_reference_tables)
     ):
+        raise KaizenError("Expected completed, tenant-verified SQL", code="INVALID_REQUEST")
+    sql = _single_statement(reply.result.sql)
+    if not _tenant_text(tenant_id) or "\0" in tenant_id:
+        raise KaizenError("Invalid tenant_id", code="INVALID_REQUEST")
+    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 300000:
+        raise KaizenError("Invalid timeout_ms", code="INVALID_REQUEST")
+    if rls_setting not in (None, "") and (
+        not isinstance(rls_setting, str)
+        or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}", rls_setting)
+    ):
+        raise KaizenError("Invalid rls_setting", code="INVALID_REQUEST")
+    if reply.tenant_scope.rls_armed and not rls_setting:
+        raise KaizenError(
+            "rls_setting is required for a reply verified with RLS", code="INVALID_REQUEST"
+        )
+    if _is_mysql(reply):
+        if rls_setting:
+            raise KaizenError("rls_setting is PostgreSQL only", code="INVALID_REQUEST")
+        # Outside string literals and quoted names, verified MySQL SQL has no
+        # comment, no other quote and no ||, && or ! except in !=.
+        bare = re.sub(r"'[^']*'|`[A-Za-z0-9_]+`", "x", sql)
+        if "\\" in sql or re.search(r"[\"#'`]|--|/\*|\|\||&&|!(?!=)", bare):
+            raise KaizenError(
+                "SQL contains a comment, backslash, quote or operator that verified MySQL SQL"
+                " never has",
+                code="INVALID_REQUEST",
+            )
+    return sql
+
+
+def _is_mysql(reply: AkumaInteractiveQueryResponse) -> bool:
+    return reply.tenant_scope is not None and reply.tenant_scope.checker == "sql_parser_mysql"
+
+
+_MySQLResult = tuple[list[str], list[dict[str, Any]]]
+
+# These modes read valid SQL differently from the checker. ANSI_QUOTES and
+# NO_BACKSLASH_ESCAPES are harmless: checked SQL has neither character.
+_MYSQL_FORBIDDEN_MODE = re.compile(r"ORACLE|PIPES_AS_CONCAT|HIGH_NOT_PRECEDENCE", re.IGNORECASE)
+_MYSQL_MULTI_STATEMENTS = 1 << 16
+
+
+def _mysql_steps(
+    sql: str, timeout_ms: int
+) -> Generator[str | None, _MySQLResult, list[dict[str, Any]]]:
+    """Yield each statement for the caller to run, or None to close the connection.
+
+    The caller sends back the columns and rows, or throws the driver's error.
+
+    Invariants:
+     1. SET TRANSACTION fails with 1568 inside a transaction, before anything
+        could commit or roll back the caller's work.
+     2. The SQL runs unchanged between START TRANSACTION READ ONLY and ROLLBACK.
+     3. The connection leaves with its own timeout restored, or closed.
+    """
+    try:
+        return (yield from _mysql_sequence(sql, timeout_ms))
+    except (Exception, GeneratorExit):
+        raise
+    except BaseException:
+        # An interrupt or a cancelled task can leave a half-read reply behind.
+        yield None
+        raise
+
+
+def _mysql_sequence(
+    sql: str, timeout_ms: int
+) -> Generator[str | None, _MySQLResult, list[dict[str, Any]]]:
+    # Alone, because PostgreSQL also answers it.
+    version = _mysql_text((yield "SELECT VERSION()"), 1)[0]
+    mariadb = "mariadb" in version.lower()
+    match = re.match(r"(?:5\.5\.5-)?(\d+)\.(\d+)", version, re.ASCII)
+    release = (int(match[1]), int(match[2])) if match else (0, 0)
+    if release < ((10, 6) if mariadb else (8, 0)):
+        raise KaizenError(
+            "This reply requires MySQL 8.0 or MariaDB 10.6 or later", code="INVALID_REQUEST"
+        )
+    name = "max_statement_time" if mariadb else "max_execution_time"
+    settings = (
+        "SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection,"
+        f" @@session.{name}"
+    )
+    sql_mode, client, connection, saved = _mysql_text((yield settings), 4)
+    mode = _MYSQL_FORBIDDEN_MODE.search(sql_mode)
+    if mode:
+        raise KaizenError(
+            f"Refusing a MySQL connection in sql_mode {mode[0].upper()}", code="INVALID_REQUEST"
+        )
+    if not sql.isascii() and not all(
+        charset.lower().startswith("utf8") for charset in (client, connection)
+    ):
+        raise KaizenError(
+            "Non-ASCII SQL requires a utf8mb4 MySQL connection", code="INVALID_REQUEST"
+        )
+    # MariaDB counts seconds to the microsecond, MySQL whole milliseconds.
+    if not re.fullmatch(
+        r"\d{1,8}(\.\d{1,6})?" if mariadb else r"\d{1,10}", saved, re.ASCII
+    ):
+        raise KaizenError(
+            f"Cannot read {name} from the MySQL connection", code="INVALID_REQUEST"
+        )
+    limit = f"{timeout_ms / 1000:.3f}" if mariadb else str(timeout_ms)
+    if 0 < float(saved) < float(limit):
+        limit = saved
+
+    restore = f"SET SESSION {name} = {saved}"
+    try:
+        yield "SET TRANSACTION READ ONLY"
+    except Exception as exc:
+        if 1568 in (getattr(exc, "errno", None), *exc.args[:1]):
+            raise _not_idle("running a verified reply") from exc
+        yield None
+        raise
+    try:
+        yield "START TRANSACTION READ ONLY"
+        yield f"SET SESSION {name} = {limit}"
+        columns, rows = yield sql
+        if not columns:
+            raise KaizenError("Query returned no result set", code="INVALID_RESPONSE")
+    except Exception:
+        try:
+            yield "ROLLBACK"
+            yield restore
+        except Exception:
+            yield None
+        raise
+    try:
+        yield "ROLLBACK"
+        yield restore
+    except Exception:
+        yield None
+        raise
+    return rows
+
+
+def _mysql_text(result: _MySQLResult, count: int) -> list[str]:
+    """Return the first row as text. Drivers differ in the types they return."""
+    values = list(result[1][0].values()) if result[1] else []
+    if len(values) != count:
+        raise KaizenError("Expected a MySQL connection", code="INVALID_REQUEST")
+    return [
+        v.decode("ascii", "replace") if isinstance(v, (bytes, bytearray))
+        else format(v, "f") if isinstance(v, float) else str(v)
+        for v in values
+    ]
+
+
+def _require_mysql(conn: Any) -> None:
+    # psycopg opens a transaction for any statement, so refuse it before one runs.
+    # aiomysql also has get_transaction_status(), so that name proves nothing.
+    if not callable(getattr(conn, "cursor", None)) or hasattr(
+        getattr(conn, "info", None), "transaction_status"
+    ):
+        raise KaizenError("Expected a MySQL connection", code="INVALID_REQUEST")
+
+
+def _mysql_close(conn: Any) -> Any:
+    """Close for good. close() alone returns a pooled connection to its pool."""
+    for name in ("invalidate", "disconnect", "close"):
+        method = getattr(conn, name, None)
+        if callable(method):
+            return method()
+    return None
+
+
+def _run_mysql(conn: Any, sql: str, timeout_ms: int) -> list[dict[str, Any]]:
+    _require_mysql(conn)
+    # aiomysql always sets this flag, so the async runner cannot refuse it. Both
+    # runners refuse every semicolon, so the SQL is one statement either way.
+    client_flag = getattr(conn, "client_flag", 0)
+    if isinstance(client_flag, int) and client_flag & _MYSQL_MULTI_STATEMENTS:
+        raise KaizenError(
+            "Refusing a MySQL connection that allows multiple statements."
+            " With mysqlclient, connect with multi_statements=False",
+            code="INVALID_REQUEST",
+        )
+    steps = _mysql_steps(sql, timeout_ms)
+    cur = conn.cursor()
+    try:
+        statement = next(steps)
+        while True:
+            if statement is None:
+                with suppress(BaseException):
+                    _mysql_close(conn)
+                statement = steps.send(([], []))
+                continue
+            try:
+                # No arguments, so the driver never interprets a % in the SQL.
+                cur.execute(statement)
+                result = _mysql_result(cur, cur.fetchall() if cur.description else [])
+            except BaseException as exc:
+                statement = steps.throw(exc)
+            else:
+                statement = steps.send(result)
+    except StopIteration as done:
+        rows: list[dict[str, Any]] = done.value
+        return rows
+    finally:
+        with suppress(Exception):
+            cur.close()
+
+
+async def _run_mysql_async(conn: Any, sql: str, timeout_ms: int) -> list[dict[str, Any]]:
+    _require_mysql(conn)
+    steps = _mysql_steps(sql, timeout_ms)
+    cur = await _awaited(conn.cursor())
+    try:
+        statement = next(steps)
+        while True:
+            if statement is None:
+                with suppress(BaseException):
+                    await _awaited(_mysql_close(conn))
+                statement = steps.send(([], []))
+                continue
+            try:
+                await _awaited(cur.execute(statement))
+                result = _mysql_result(
+                    cur, await _awaited(cur.fetchall()) if cur.description else []
+                )
+            except BaseException as exc:
+                statement = steps.throw(exc)
+            else:
+                statement = steps.send(result)
+    except StopIteration as done:
+        rows: list[dict[str, Any]] = done.value
+        return rows
+    finally:
+        with suppress(Exception):
+            await _awaited(cur.close())
+
+
+def _mysql_result(cur: Any, rows: Any) -> _MySQLResult:
+    if not cur.description:
+        return [], []
+    return [col[0] for col in cur.description], _dict_rows(cur, rows)
+
+
+async def _awaited(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _valid_scope(scope: AkumaTenantScopeReceipt) -> bool:
+    return (
+        scope.verified is True
+        and scope.mode in ("column_ast", "column_ast_and_rls", "schema_per_tenant")
+        and scope.checker in ("sql_parser_pg", "sql_parser_pg+db_txn", "sql_parser_mysql")
+        and scope.rls_armed is (scope.mode == "column_ast_and_rls")
+        and (not scope.rls_armed or scope.checker == "sql_parser_pg+db_txn")
+        and type(scope.scoped_tables) is int and scope.scoped_tables >= 0
+        and type(scope.shared_reference_tables) is int and scope.shared_reference_tables >= 0
+    )
+
+
+def _parse_tenant_scope(value: Any) -> AkumaTenantScopeReceipt:
+    fields = {"mode", "verified", "scopedTables", "sharedReferenceTables", "rlsArmed", "checker"}
+    if not isinstance(value, dict) or set(value) != fields:
         raise ValueError("invalid tenant scope")
-    return AkumaTenantScopeReceipt(
+    scope = AkumaTenantScopeReceipt(
         mode=value["mode"],
         verified=value["verified"],
-        scoped_tables=_cd_int(value, "scopedTables", minimum=0),
-        shared_reference_tables=_cd_int(value, "sharedReferenceTables", minimum=0),
+        scoped_tables=value["scopedTables"],
+        shared_reference_tables=value["sharedReferenceTables"],
         rls_armed=value["rlsArmed"],
         checker=value["checker"],
     )
+    if not _valid_scope(scope):
+        raise ValueError("invalid tenant scope")
+    return scope
 
 
 def _confirmed_decodes_path(source_id: str, suffix: str) -> str:
@@ -1697,6 +2129,19 @@ class AsyncAkumaClient:
 
     def __init__(self, client: AkumaClient) -> None:
         self._client = client
+
+    async def execute_verified(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+    ) -> list[dict[str, Any]]:
+        return await self._client.execute_verified_async(
+            reply, conn, tenant_id=tenant_id, rls_setting=rls_setting, timeout_ms=timeout_ms
+        )
 
     async def list_curation(self, source_id: str) -> AkumaCurationResponse:
         return await asyncio.to_thread(self._client.list_curation, source_id)
