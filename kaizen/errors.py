@@ -50,6 +50,21 @@ class KaizenRateLimitError(KaizenError):
         self.retry_after = retry_after
 
 
+class KaizenResultTruncatedError(KaizenError):
+    """A verified query has more rows than the reply's row cap.
+
+    The method that ran it has no way to say so, so it returns no rows.
+    """
+
+    def __init__(self, row_cap: int):
+        super().__init__(
+            f"The result has more rows than the cap of {row_cap}. Use execute_verified_result"
+            f" to read the first {row_cap} and see that rows were left out.",
+            code="RESULT_TRUNCATED",
+        )
+        self.row_cap = row_cap
+
+
 class KaizenValidationError(KaizenError):
     """Validation error for SDK inputs."""
 

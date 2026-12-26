@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import unittest
 from dataclasses import replace
 from decimal import Decimal
@@ -2415,6 +2416,10 @@ class ExecuteVerifiedMySQLTests(unittest.IsolatedAsyncioTestCase):
             cursor=lambda: cur, autocommit=Mock(), commit=Mock(), rollback=Mock(),
             close=lambda: calls.append("close"), get_transaction_status=lambda: True,  # aiomysql
         )
+        if not asynchronous:
+            conn._sock, far = socket.socketpair()
+            self.addCleanup(far.close)
+            self.addCleanup(conn._sock.close)
         return conn, calls
 
     def sequence(self, name, limit, restored):
@@ -2592,3 +2597,14 @@ class ExecuteVerifiedMySQLTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(KaizenError, "Expected a MySQL connection"):
                     await self.run_reply(other, asynchronous)
             self.assertEqual(calls, [])
+
+    async def test_a_hidden_socket_is_refused(self):
+        conn, calls = self.connect()
+        conn.cursor = Mock()  # in the C extension of Connector/Python this sends a ping
+        for hidden in ({"_sock": None}, {"_sock": None, "_socket": None, "_cmysql": object()}):
+            vars(conn).update(hidden)
+            with self.assertRaisesRegex(KaizenError, "use_pure=True") as raised:
+                await self.run_reply(conn)
+            self.assertEqual(raised.exception.code, "INVALID_REQUEST")
+        conn.cursor.assert_not_called()
+        self.assertEqual(calls, [])

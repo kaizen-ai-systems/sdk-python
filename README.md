@@ -148,6 +148,8 @@ akuma.delete_source(created.source_id)
 provenance and Kai confirmed meanings, and branch on `status`:
 `completed`, `needs_clarification` (answer with `consume_clarification`),
 `rejected`, or `abstained`. Treat any other status as not completed.
+A tenant token answers a clarification in another way, described below under
+"Clarifications".
 
 ### Tenant scoping and unanswered questions
 
@@ -173,9 +175,155 @@ print(issued.expires_at, report.total_unanswered)
 
 Use `get_tenant_policy` to read the policy and `delete_tenant_policy` to remove it.
 Pass `issued.token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
-process. It exposes only `akuma.query_interactive`. Completed queries can
-include a `tenantScope` receipt. Present no answer for `abstained`. The owner
-report withholds sample prompts for groups containing tenant events.
+process. It exposes `akuma.query_interactive` and `akuma.verify_tenant_sql`.
+Completed queries can include a `tenantScope` receipt. Present no answer for
+`abstained`. The owner report withholds sample prompts for groups containing
+tenant events.
+
+### Tables with another tenant column
+
+Set `table_scopes` when some tables name the tenant differently from the policy's
+`tenant_column`. Every table it names must also be in `allowed_tables`. The server must
+have table scopes turned on, and the source needs schema evidence for each allowed
+table: sync a connected PostgreSQL source again, or upload a schema with
+`key_evidence=1` and `facts` on its tables and columns.
+
+```python
+from kaizen import AkumaTableScope
+
+policy = AkumaTenantPolicyInput(
+    mode="column_scope", tenant_column="org_id", tenant_value_type="text",
+    allowed_tables=["public.orders", "public.ledger"],
+    table_scopes={"public.ledger": AkumaTableScope(tenant_column="owner_id")},
+)
+akuma.validate_tenant_policy(source_id, policy)
+akuma.upsert_tenant_policy(source_id, policy)
+```
+
+- `validate_tenant_policy` makes every check of `upsert_tenant_policy`
+  and stores nothing, so tokens stay valid. Validation errors in a policy with
+  `table_scopes` return HTTP 400 with `code: tenant_policy_invalid` and a `problems`
+  list, which the error keeps in `data`. Other rejected requests, such as an
+  invalid policy without `table_scopes`, unavailable table scopes or a policy that
+  omits stored `table_scopes`, can return a different error or HTTP 409.
+- `table_scopes=None` leaves the member out. When the stored policy has scopes, the
+  API then returns HTTP 409 with `code: tenant_policy_table_scopes_required` and
+  changes nothing. Send back what `get_tenant_policy` returned to keep them, or `{}`
+  to remove them.
+- `warnings` on a policy names the tables that the present schema no longer
+  supports. Queries on them are refused, and the other tables keep working.
+- `via` takes the tenant from a parent table:
+  `AkumaTableScope(via=AkumaViaScope(column="order_id", parent="public.orders", parent_key="id"))`.
+  A server that does not accept `via` refuses the policy with the problem
+  `table_scope_via_unavailable`. One that accepts no table scopes refuses every
+  table scope with the problem `table_scopes_unavailable`.
+  While a policy has a `via`, a query whose totals the source's keys do not prove
+  returns the status `abstained` with the code `AKUMA_CODE_JOIN_FANOUT_UNPROVEN`.
+
+### Safe updates, earlier versions and drafts
+
+Pass the revision that you read, and a change that somebody else made in the meantime is
+not overwritten. The API then returns HTTP 409 with `code: tenant_policy_conflict`:
+
+```python
+current = akuma.get_tenant_policy(source_id)
+policy = current.to_input()
+policy.allowed_tables = [*current.allowed_tables, "public.invoices"]
+akuma.upsert_tenant_policy(source_id, policy, expected_revision=current.policy_revision)
+```
+
+Pass `expected_revision=0` for a source that has no policy yet. A server without this check
+returns HTTP 400. Do not send the policy again without the revision.
+
+The next methods need a server with policy history turned on, and return HTTP 404 without it.
+
+```python
+live, earlier, *_ = akuma.list_tenant_policy_versions(source_id).versions
+print(akuma.diff_tenant_policy_versions(source_id, "live", earlier.policy_revision).changes)
+
+restored = akuma.restore_tenant_policy_version(
+    source_id, earlier.policy_revision,
+    expected_policy_revision=live.policy_revision,
+    expected_contract_revision=0,  # the source has no reporting contract
+)
+print(restored.policy_revision, restored.warnings)
+```
+
+- `set_tenant_policy_draft` stores a proposed policy without changing the live one. Read its
+  `problems`, and make it live with `activate_tenant_policy_draft`.
+- A restore and an activation save a policy with a new revision, so mint new tenant tokens.
+- `client.async_akuma` has the same methods.
+
+### Try a tenant policy on your own checks
+
+`replay_policy` runs a list of SQL statements against a policy and says which ones would
+verify. No SQL runs on any database, and nothing is stored. The server must have policy
+replay turned on, and the client needs the source owner's key.
+
+```python
+from kaizen import (
+    AkumaPolicyReplayCandidate,
+    AkumaPolicyReplayRequest,
+    AkumaPolicyTestCaseInput,
+)
+
+report = akuma.replay_policy(source_id, AkumaPolicyReplayRequest(
+    target=AkumaPolicyReplayCandidate(policy),
+    baseline="live",
+    cases=[
+        AkumaPolicyTestCaseInput(
+            id="own-orders", tenant_value="org_test",
+            sql="SELECT o.id FROM public.orders o WHERE o.org_id = 'org_test' LIMIT 5",
+            expect={"outcome": "verified"},
+        ),
+        AkumaPolicyTestCaseInput(
+            id="no-tenant-filter", tenant_value="org_test",
+            sql="SELECT o.id FROM public.orders o LIMIT 5",
+            expect={"outcome": "not_verified"},
+        ),
+    ],
+))
+if report.summary.state != "passed":
+    raise SystemExit(f"{report.summary.failed} of {report.summary.total} checks failed")
+```
+
+- A returned report does not mean that the checks passed. Only the state `passed` does.
+- `target="live"`, the default, checks the stored policy. `baseline="live"` compares every
+  check with the stored policy. A candidate keeps the source's reporting contract unless
+  you set `reporting_contract` or `without_reporting_contract=True`.
+- The SQL is sent to Kaizen as it is, so use a test tenant and test values.
+- By default the report repeats none of your SQL, names or ids, and `ordinal` is the
+  position of a check. `detail="full"` returns them too.
+- `evaluate_policy_replay` takes the dialect, the tables and the policy in the request
+  instead of a source. `get_policy_replay_engine` says which engine runs the checks.
+- `target` can also be `AkumaPolicyReplayDraft`, `AkumaPolicyReplayRevision` or
+  `AkumaPolicyReplayRestorePreview`, when the server has policy history turned on.
+- `client.async_akuma` has the same methods.
+- A report is not a receipt, and no runner accepts it. A check that passed does not
+  authorize its SQL to run. That takes a proof from `verify_tenant_sql`, and the hosted API
+  does not support SQL verification yet.
+
+A server with saved checks turned on can keep up to 200 of them with a source.
+`cases="saved"` then runs those that are enabled.
+
+```python
+from kaizen import AkumaPolicyReplayRequest, AkumaSavedPolicyTestCaseInput
+
+akuma.save_policy_test_case(source_id, AkumaSavedPolicyTestCaseInput(
+    case_key="no-tenant-filter", origin="manual", tenant_value="org_test",
+    sql="SELECT o.id FROM public.orders o LIMIT 5",
+    expect={"outcome": "not_verified"},
+    test_data_attested=True,
+))
+report = akuma.replay_policy(source_id, AkumaPolicyReplayRequest("saved"))
+```
+
+- Kaizen stores the SQL, the title, the tenant and the expectation as readable text. With
+  `test_data_attested=True` you say that all of it is test data. Nothing is sent without it.
+- A `case_key` that is saved already is replaced. `list_policy_test_cases`,
+  `get_policy_test_case`, `update_policy_test_case`, `delete_policy_test_case` and
+  `delete_all_policy_test_cases` do the rest.
+- Without an enabled check the state is `empty`, not `passed`.
 
 ### Run Kai behind your VPC
 
@@ -209,10 +357,181 @@ a quoted string, and results with duplicate column names. If the receipt
 reports `rls_armed`, the RLS setting is required. It also refuses a
 psycopg or asyncpg connection with an open transaction.
 
+**Row caps and truncation.** A reply returns at most `max_rows` rows, up to 1,000 unless you export. Use
+`execute_verified_result` to learn whether the rows are complete. It takes the
+same arguments as `execute_verified`.
+
+```python
+from kaizen import AkumaQueryExecution
+
+reply = kai.query_interactive(
+    dialect="postgres", prompt=prompt, mode="sql-only",
+    execution=AkumaQueryExecution(row_probe=True),
+)
+result = kai.execute_verified_result(reply, conn, tenant_id=session_tenant_id)
+print(result.row_count, result.row_cap, result.truncation, result.truncated)
+```
+
+| Truncation | Meaning |
+| --- | --- |
+| `none` | Every row was returned. |
+| `exact` | More rows exist and were left out. Needs the row probe. |
+| `possible` | The cap was reached. More rows may exist. |
+| `limit_reached` | The query's own limit, below the cap, was reached. |
+| `unknown` | The reply does not state its row cap, because it comes from an older server. |
+
+The row probe is optional. It fetches one row past the cap, so the runner knows
+when rows were left out. SDK 0.26.0 and older refuse a reply that uses it, so
+upgrade every runner first. `execute_verified` returns only rows, so it raises
+`KaizenResultTruncatedError` (`RESULT_TRUNCATED`) when more rows are known to exist.
+The async version is `execute_verified_result_async`, or
+`client.async_akuma.execute_verified_result`.
+
+**Scope summary.** A completed reply has a `scope_summary`: which tables the SQL reads, which
+of them are limited to the tenant, and the row limit. For simple queries it also lists
+the filters, grouping and sorting. Its `detail` is `full`, `partial` or `minimal`, and
+it says when something was left out. The API derives it from the SQL, not from a model.
+Show it as plain text. Never treat it as markup or pass it to a model as instructions.
+
+**Not on the hosted API yet.** The six sections below, from "Verify SQL you already have"
+through "Tenant time zones (PostgreSQL)", describe capabilities unavailable at
+`api.kaizenaisystems.com`. Ordinary verified replies of up to 1,000 rows can still use the
+streaming runner. Check the [release notes](https://www.kaizenaisystems.com/releases) for
+availability.
+
+**Verify SQL you already have.** Mint the token with `allow_sql_verify=True`, then call
+`verify_tenant_sql` before every run. Kaizen proves the exact SQL again under the
+current policy and the schema it has stored. It uses no model and does not run the SQL.
+
+```python
+issued = akuma.mint_tenant_token(source_id, AkumaTenantTokenRequest(
+    tenant_value=session_tenant_id, allow_sql_verify=True,
+))
+verifier = KaizenClient(api_key=issued.token).akuma
+proven = verifier.verify_tenant_sql(saved_report.sql, "postgres")
+if proven.status != "completed":
+    raise RuntimeError("This report cannot run.")
+result = verifier.execute_verified_result(proven, conn, tenant_id=session_tenant_id)
+```
+
+The SQL must have its own plain row limit, no surrounding space and no final
+semicolon. Do not run an `abstained` reply. Verification proves which rows a
+statement can read. It is not permission to run SQL that an end user typed. Keep
+a token with this capability on your server.
+
+**Export above 1,000 rows.** Mint the token with `export_max_rows`, set `max_rows` and
+the row probe, and run the reply with `execute_verified_stream_async`. It gives the rows to your sink in batches.
+
+```python
+issued = akuma.mint_tenant_token(source_id, AkumaTenantTokenRequest(
+    tenant_value=session_tenant_id, export_max_rows=50000,
+))
+exporter = KaizenClient(api_key=issued.token).akuma
+reply = exporter.query_interactive(
+    dialect="postgres", prompt=prompt, mode="sql-only", max_rows=50000,
+    execution=AkumaQueryExecution(row_probe=True),
+)
+
+async def on_rows(rows):
+    await write_rows(temp_file, rows)
+
+async with pool.acquire() as conn:
+    result = await exporter.execute_verified_stream_async(
+        reply, conn, tenant_id=session_tenant_id, on_rows=on_rows,
+    )
+print(result.row_count, result.truncation)
+```
+
+- **When the runner fails, throw away the rows that your sink got.** Publish the file only after
+  the runner has returned without an error.
+- Export is off by default on the API. Upgrade every service that runs replies before you mint
+  such a token, because older SDKs refuse the reply or read all of it into memory.
+- To export the rest of a preview without a new question, send its SQL and receipt to
+  `verify_tenant_sql` with `rebound=AkumaRebound(receipt)` and the new `max_rows`. That token also needs
+  `allow_sql_verify`.
+  A `LIMIT` that is part of the question, such as a "top 10", stays as it is (`row_bound_fixed`).
+- PostgreSQL needs the async runner with a connection from asyncpg or psycopg 3. MySQL and MariaDB need
+  aiomysql with `stream_cursor=aiomysql.cursors.SSCursor`, or `execute_verified_stream` with a PyMySQL connection
+  opened with `read_timeout` and `stream_cursor=pymysql.cursors.SSCursor`. Other connections are refused,
+  because a stalled network could block them forever. Pass the connection itself, not a wrapper.
+- A batch has 1,000 rows, or `batch_rows` from 100 to 5,000. Memory follows the batch, so lower it for
+  large rows. The whole run, with the time in your sink, may take 30 seconds, or `timeout_ms` up to
+  five minutes.
+- Without an `ORDER BY`, a capped export has arbitrary rows. The export is one read-only
+  transaction, which stays open for as long as your sink takes.
+
+**Receipts.** Send `receipts="signed"` with a query to get a signed `receipt`, valid for 24
+hours. Kaizen does not store it, and only Kaizen can check it. The runner refuses a
+reply that does not match its own receipt.
+
+**Follow-ups.** To let a user refer to an earlier answer, keep its question and its
+reply with a receipt, and send them back. The server must have follow-ups enabled.
+
+```python
+from kaizen import follow_up_from
+
+question = "Show revenue last quarter"
+first = kai.query_interactive("postgres", question, receipts="signed")
+second = kai.query_interactive(
+    "postgres", "Now by month", receipts="signed", follow_up=follow_up_from(first, question)
+)
+```
+
+Kai checks the receipt, then writes and proves a complete new query. It never edits the
+earlier one, and result rows are never sent. After a policy change the request fails with
+HTTP 409 and `followup_receipt_stale`. Ask the whole question again. Each use of a receipt is
+a new billed question.
+
+**Clarifications.** A question can mean two or three things in your schema. Send
+`clarifications="stateless"` in `sql-only` mode to let Kai ask instead of guessing. The
+server must have clarifications enabled.
+
+```python
+from typing import Any
+
+from kaizen import answer_clarification
+
+request: dict[str, Any] = {
+    "dialect": "postgres", "prompt": "Show revenue last quarter", "clarifications": "stateless",
+}
+reply = kai.query_interactive(**request)
+if reply.status == "needs_clarification" and reply.clarification:
+    # ask_user is your own UI.
+    option_id = ask_user(reply.clarification.question, reply.clarification.options)
+    reply = kai.query_interactive(**answer_clarification(request, reply, option_id))
+```
+
+Each option has a `ref` that names its table, column, value or measure, so you can show
+your own name for it. Labels can contain names from your schema. Show them as plain text.
+Kaizen keeps nothing between the two requests, so the answer repeats the whole original
+request. A clarified answer is two billed questions, and a choice expires after 30 minutes.
+
+**Tenant time zones (PostgreSQL).** A token minted with
+`timezone="America/Chicago"` makes "today" mean that zone's day, while the
+server has the feature on. The query must declare that you will run the SQL in
+that zone, and so must `verify_tenant_sql`. Every runner then sets it for its
+transaction, the streaming ones too.
+
+```python
+reply = kai.query_interactive(
+    dialect="postgres", prompt=prompt, mode="sql-only",
+    execution=AkumaQueryExecution(session_timezone=True),
+)
+rows = kai.execute_verified(
+    reply, conn, tenant_id=session_tenant_id, expected_timezone="America/Chicago",
+)
+```
+
+Such a reply needs a connection of `psycopg` 3, `psycopg2` or `asyncpg` 0.25 or
+later. Any other class is refused, wrappers included. `TIMEZONE_MISMATCH` means
+that the reply is not for `expected_timezone`, and `TIMEZONE_UNSUPPORTED` that
+your database does not know the zone. In both cases the SQL was not sent.
+
 **MySQL and MariaDB.** Send `dialect="mysql"` for both. Pass an idle DB-API
-connection from PyMySQL, mysqlclient or MySQL Connector/Python. Open a
-mysqlclient connection with `multi_statements=False`, because the runner refuses
-its default. With aiomysql, use `execute_verified_async`. The reply's checker
+connection from PyMySQL, mysqlclient or MySQL Connector/Python. The runner refuses
+the defaults of two of them: connect with `multi_statements=False` in mysqlclient,
+and with `use_pure=True` in Connector/Python, whose C extension cannot stop waiting
+for a server that does not answer. With aiomysql, use `execute_verified_async`. The reply's checker
 (`sql_parser_mysql`) selects the runner, so there is no dialect option.
 Requires MySQL 8.0+ or MariaDB 10.6+.
 

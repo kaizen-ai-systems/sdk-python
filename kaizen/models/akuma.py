@@ -1,7 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypedDict
+
+from .._types import AkumaTruncation
+
+# The `code` of an abstained reply when the source's keys do not show that a join
+# leaves each row of a total once. Present no answer. `code` is an open set: treat a
+# value that you do not know in the same way.
+AKUMA_CODE_JOIN_FANOUT_UNPROVEN = "join_fanout_unproven"
 
 
 @dataclass
@@ -36,6 +43,73 @@ class Guardrails:
 
 
 @dataclass
+class AkumaQueryExecution:
+    """What the code that runs an interactive reply can do. Tenant tokens only.
+
+    `row_probe` says that whatever runs the reply returns at most
+    `row_bound.cap` rows and reports whether more exist, as
+    `execute_verified_result` does. `session_timezone` says that the SQL will run in
+    the time zone of the tenant token, as every runner of this SDK runs it. A token
+    with a time zone needs it, and any other token ignores it. SDK 0.26.0 and older
+    runners refuse a reply that uses either one.
+    """
+
+    row_probe: bool = False
+    session_timezone: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        declared = {"rowProbe": self.row_probe, "sessionTimezone": self.session_timezone}
+        return {name: True for name, value in declared.items() if value}
+
+
+@dataclass
+class AkumaClarificationReply:
+    """The choice that answers a stateless clarification.
+
+    `answer_clarification` builds it with the rest of the request.
+    """
+
+    token: str
+    option_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"token": self.token, "optionId": self.option_id}
+
+
+@dataclass
+class AkumaRebound:
+    """Asks for a new LIMIT in place of the one that Kai added to submitted SQL.
+
+    `receipt` is the one that came with that SQL.
+    """
+
+    receipt: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"receipt": self.receipt}
+
+
+@dataclass
+class AkumaFollowUp:
+    """An earlier question, the SQL that answered it and the receipt for both.
+
+    `follow_up_from` builds it from a completed reply. Each member is exactly as it
+    was sent or received. It never carries result rows.
+    """
+
+    prior_question: str
+    prior_sql: str
+    receipt: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "priorQuestion": self.prior_question,
+            "priorSql": self.prior_sql,
+            "receipt": self.receipt,
+        }
+
+
+@dataclass
 class AkumaQueryResponse:
     """Response from Akuma query."""
 
@@ -48,19 +122,47 @@ class AkumaQueryResponse:
 
 
 @dataclass
+class AkumaClarificationRef:
+    """What an option of a stateless clarification stands for.
+
+    A host can map it to its own display name.
+    """
+
+    # table, column, time_column, enum_value or measure.
+    kind: str
+    # "schema.table", or the table alone with tenant_schema. A measure has none.
+    table: str | None = None
+    # The table is in the tenant's own schema, which is not named.
+    tenant_schema: bool = False
+    # On a column, a time_column and an enum_value.
+    column: str | None = None
+    # The value of an enum_value.
+    code: str | None = None
+    # The name of a measure.
+    name: str | None = None
+
+
+@dataclass
 class AkumaClarificationOption:
-    """One disambiguation choice presented in a needs_clarification response."""
+    """One disambiguation choice presented in a needs_clarification response.
+
+    `label` is text to display, and can contain names from your schema.
+    """
 
     id: str
     label: str
     description: str | None = None
+    # On every option of a tenant_stateless clarification.
+    ref: AkumaClarificationRef | None = None
 
 
 @dataclass
 class AkumaClarification:
     """Structured payload returned alongside a needs_clarification status.
 
-    `clarification_token` is opaque; clients echo it back verbatim on consume.
+    `clarification_token` is opaque; clients echo it back verbatim. Answer the kind
+    tenant_stateless with `answer_clarification` and any other kind with
+    `consume_clarification`.
     """
 
     clarification_token: str
@@ -137,8 +239,56 @@ class AkumaProvenance:
 
 
 @dataclass
+class AkumaViaScope:
+    """The parent of a table: `column` holds the value of `parent_key`, a unique key of `parent`."""
+
+    column: str
+    parent: str
+    parent_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"column": self.column, "parent": self.parent, "parentKey": self.parent_key}
+
+
+@dataclass
+class AkumaTableScope:
+    """How one table shows which tenant a row belongs to. Set exactly one member.
+
+    `tenant_column` is the table's own tenant column. `via` takes the tenant from
+    the row's parent. A server that does not accept `via` refuses the policy with the
+    problem `table_scope_via_unavailable`. One that accepts no table scopes refuses
+    every table scope with the problem `table_scopes_unavailable`.
+    """
+
+    tenant_column: str | None = None
+    via: AkumaViaScope | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if self.tenant_column is not None:
+            payload["tenantColumn"] = self.tenant_column
+        if self.via is not None:
+            payload["via"] = self.via.to_dict()
+        return payload
+
+
+@dataclass
+class AkumaTenantPolicyWarning:
+    """Something about a policy that its owner should know. Ignore an unknown `code`."""
+
+    code: str
+    table: str | None = None
+    problem: str | None = None
+
+
+@dataclass
 class AkumaTenantPolicyInput:
-    """Use column_scope or schema_per_tenant on a connected PostgreSQL source."""
+    """Use column_scope or schema_per_tenant on a connected PostgreSQL source.
+
+    `table_scopes` names the tables whose tenant column is not `tenant_column`, by
+    their names in `allowed_tables`. With None, the API refuses to replace a policy
+    that has scopes (HTTP 409). An empty dict removes them.
+    """
 
     mode: str
     tenant_column: str | None = None
@@ -148,8 +298,10 @@ class AkumaTenantPolicyInput:
     shared_reference_tables: list[str] | None = None
     tenant_schema_prefix: str | None = None
     shared_reference_schemas: list[str] | None = None
+    table_scopes: dict[str, AkumaTableScope] | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        scopes = self.table_scopes
         payload = {
             "mode": self.mode,
             "tenantColumn": self.tenant_column,
@@ -159,12 +311,22 @@ class AkumaTenantPolicyInput:
             "sharedReferenceTables": self.shared_reference_tables,
             "tenantSchemaPrefix": self.tenant_schema_prefix,
             "sharedReferenceSchemas": self.shared_reference_schemas,
+            "tableScopes": None
+            if scopes is None
+            else {table: scope.to_dict() for table, scope in scopes.items()},
         }
         return {k: v for k, v in payload.items() if v is not None}
 
 
 @dataclass
 class AkumaSourceTenantPolicy:
+    """A stored policy.
+
+    `table_scopes` is None for a policy without scopes, so sending back what was
+    read keeps it. `warnings` says why the policy is not in force, and which
+    tables the present schema no longer supports.
+    """
+
     source_id: str
     policy_revision: int
     created_at: str
@@ -177,6 +339,8 @@ class AkumaSourceTenantPolicy:
     shared_reference_tables: list[str]
     tenant_schema_prefix: str | None
     shared_reference_schemas: list[str]
+    table_scopes: dict[str, AkumaTableScope] | None = None
+    warnings: list[AkumaTenantPolicyWarning] = field(default_factory=list)
 
     def to_input(self) -> AkumaTenantPolicyInput:
         """Return the writable fields for a policy update."""
@@ -189,22 +353,199 @@ class AkumaSourceTenantPolicy:
             shared_reference_tables=self.shared_reference_tables,
             tenant_schema_prefix=self.tenant_schema_prefix,
             shared_reference_schemas=self.shared_reference_schemas,
+            table_scopes=self.table_scopes,
         )
 
 
 @dataclass
+class AkumaTableResolution:
+    """How queries on one allowed table are held to one tenant.
+
+    `kind` is "tenant_column" (by `column`), "shared" (not at all) or "via" (by
+    `parent` and `parent_key`). `evidence` is what the source's schema establishes.
+    """
+
+    table: str
+    kind: str
+    depth: int
+    evidence: list[str]
+    column: str | None = None
+    parent: str | None = None
+    parent_key: str | None = None
+
+
+@dataclass
+class AkumaTenantPolicyValidation:
+    """The result of a check that stores nothing. `policy` can be sent as it is."""
+
+    valid: bool
+    policy: AkumaTenantPolicyInput
+    resolution: list[AkumaTableResolution]
+    warnings: list[AkumaTenantPolicyWarning]
+
+
+@dataclass
+class AkumaVersionReportingContract:
+    """The reporting contract that was live beside a version.
+
+    `state` is "recorded", "absent" or "not_applicable".
+    """
+
+    state: str
+    revision: int | None
+    hash: str | None
+
+
+@dataclass
+class AkumaTenantPolicyVersion:
+    """A policy that was live.
+
+    `event` is "baseline", "saved", "restored", "draft_activated" or "deleted". More
+    can follow. `provenance` is "trigger", or "migration" for the version that was
+    live when the history began. `policy_digest` names the content, and is None when
+    `event` is "deleted". `policy` is set only by get_tenant_policy_version, for every
+    `event` but "deleted".
+    """
+
+    policy_revision: int
+    event: str
+    provenance: str
+    recorded_at: str
+    restored_from_revision: int | None
+    policy_digest: str | None
+    reporting_contract: AkumaVersionReportingContract
+    live: bool
+    policy: AkumaTenantPolicyInput | None = None
+
+
+@dataclass
+class AkumaTenantPolicyVersionList:
+    """A page of versions, the newest first and without their policies.
+
+    `next_before` is the `before` of the next page, and None on the last one.
+    """
+
+    versions: list[AkumaTenantPolicyVersion]
+    next_before: int | None = None
+
+
+@dataclass
+class AkumaPolicyChange:
+    """One difference between two policies. `path` is a JSON pointer into the policy.
+
+    `op` is "add" (`from_` is None), "remove" (`to` is None) or "replace". A list is
+    a set: a name that joins or leaves it is an "add" or a "remove" at the path of
+    the list.
+    """
+
+    path: str
+    op: str
+    from_: Any = None
+    to: Any = None
+
+
+@dataclass
+class AkumaPolicyDiff:
+    """What differs between two policies. `from_` and `to` are as they were requested."""
+
+    from_: str
+    to: str
+    changes: list[AkumaPolicyChange]
+
+
+@dataclass
+class AkumaPolicyReview:
+    """What somebody reviewed.
+
+    The write changes nothing and returns HTTP 409 when it would save another policy,
+    leave another contract in place, or judge the policy against another schema.
+    `contract_hash` is the contract that is live afterwards, and None for none.
+    """
+
+    policy_digest: str
+    contract_hash: str | None
+    schema_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policyDigest": self.policy_digest,
+            "contractHash": self.contract_hash,
+            "schemaDigest": self.schema_digest,
+        }
+
+
+@dataclass
+class AkumaContractIdentity:
+    revision: int
+    hash: str
+
+
+@dataclass
+class AkumaRestoredTenantPolicy(AkumaSourceTenantPolicy):
+    """The policy that is live after a restore.
+
+    It has a new `policy_revision`, so every earlier tenant token is invalid.
+    `contract_kept` is the reporting contract that stays live, or None.
+    """
+
+    restored_from_revision: int = 0
+    tokens_invalidated: bool = True
+    contract_kept: AkumaContractIdentity | None = None
+
+
+@dataclass
+class AkumaActivatedTenantPolicy(AkumaSourceTenantPolicy):
+    """The policy that is live after the activation of a draft.
+
+    It has a new `policy_revision`, so every earlier tenant token is invalid.
+    `reporting_contract` is the reporting contract that is live now, or None.
+    """
+
+    tokens_invalidated: bool = True
+    reporting_contract: AkumaContractIdentity | None = None
+
+
+@dataclass
+class AkumaPolicyProblem:
+    """A reason to refuse a policy.
+
+    `path` is a JSON pointer into the request that saved it. Handle a `code` that you
+    do not know as a refusal without a known reason.
+    """
+
+    path: str
+    code: str
+    detail: str | None = None
+
+
+@dataclass
 class AkumaTenantTokenRequest:
-    """Bind exactly one tenant value or schema."""
+    """Bind exactly one tenant value or schema.
+
+    `timezone` is a canonical IANA name, such as America/Chicago or UTC. Days and
+    "today" in the tenant's answers are then those of that zone. PostgreSQL
+    sources only.
+    """
 
     tenant_value: str | None = None
     tenant_schema: str | None = None
     ttl_seconds: int | None = None
+    timezone: str | None = None
+    # Lets the token call verify_tenant_sql.
+    allow_sql_verify: bool = False
+    # From 1,001 to 100,000. Lets a request that sets execution.row_probe ask for up
+    # to that many rows. A streaming runner runs the reply. Without it the token's
+    # ceiling is 1,000 rows.
+    export_max_rows: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
             "tenantValue": self.tenant_value,
             "tenantSchema": self.tenant_schema,
             "ttlSeconds": self.ttl_seconds,
+            "timezone": self.timezone,
+            "allowSqlVerify": self.allow_sql_verify or None,
+            "exportMaxRows": self.export_max_rows,
         }
         return {k: v for k, v in payload.items() if v is not None}
 
@@ -216,6 +557,10 @@ class AkumaTenantTokenResponse:
     policy_revision: int
     mode: str
     source_id: str
+    timezone: str | None = None
+    # The requested export_max_rows. The server can lower the ceiling or turn export
+    # off later, for this token too.
+    export_max_rows: int | None = None
 
 
 @dataclass
@@ -250,6 +595,292 @@ class AkumaTenantScopeReceipt:
 
 
 @dataclass
+class AkumaRowBound:
+    """The outermost row limit of the SQL in a completed tenant reply.
+
+    `cap` is the most rows a runner may return. `sql_limit` is the LIMIT in the
+    SQL, and it is `cap + 1` exactly when `probe` is true. `source` is who wrote
+    it: "injected" by Kai, "query" for the generated query itself, or "saved"
+    for submitted SQL. `probe` says that Kai asked for one row past the cap,
+    which shows whether more rows exist. `rebound` says that Kai replaced its own
+    earlier limit, because the request set `rebound`.
+    """
+
+    cap: int
+    sql_limit: int
+    source: str
+    probe: bool
+    probe_requested: bool
+    offset: int | None = None
+    rebound: bool = False
+
+
+@dataclass
+class AkumaScopeSummary:
+    """What the SQL of a completed tenant reply reads and how it is limited.
+
+    The server derives it from the proven SQL, never from a model. `text` renders
+    the other members in English. It holds table and column names of the source,
+    so show it as plain text and never as HTML or a prompt.
+
+    `detail` is "full", "partial" or "minimal"; treat another value as "minimal".
+    `complete` says that `detail` is "full". `unlisted` counts the conditions that
+    `filters` does not describe. The nested objects keep their names in the API. A
+    table in the tenant's own schema has `tenantSchema` set and no schema in
+    `table`. `crossJoins` in `structure` counts the joins without a join condition.
+    The `aggregate` of a unit is "none", "sum", "avg", "min", "max" or "other". The
+    `type` of a sort key, when the server knows it, is "number", "date", "boolean"
+    or "text".
+
+    The `kind` of a filter is "comparison", "period", "required" (a filter that the
+    reporting contract requires, with a `test` or an `expression`) or "enum" (codes
+    that it declares, each with a `code` and a `label`). The `polarity` of an enum
+    filter is "include" or "exclude", and `excludesEmpty` says that an exclusion can
+    also leave out rows without a value. `timezone` is that of the tenant token.
+    """
+
+    version: int
+    detail: str
+    complete: bool
+    text: str
+    reads: list[dict[str, Any]]
+    tenant: dict[str, Any]
+    structure: dict[str, Any]
+    filters: list[dict[str, Any]]
+    unlisted: dict[str, Any]
+    grouping: list[dict[str, Any]]
+    units: list[dict[str, Any]]
+    sort: list[dict[str, Any]]
+    limit: dict[str, Any]
+    timezone: str | None = None
+
+
+@dataclass
+class AkumaVerifiedResult:
+    """What `execute_verified_result` read.
+
+    `row_cap` is None when `truncation` is "unknown". `truncated` says that the
+    cap was reached: `truncation` is "exact" or "possible".
+    """
+
+    rows: list[dict[str, Any]]
+    row_count: int
+    row_cap: int | None
+    truncation: AkumaTruncation
+    truncated: bool
+
+
+@dataclass
+class AkumaStreamResult:
+    """What a streaming runner read. It has no rows, because the sink got them.
+
+    `truncated` says that the cap was reached: `truncation` is "exact" or "possible".
+    """
+
+    row_count: int
+    row_cap: int
+    truncation: AkumaTruncation
+    truncated: bool
+
+
+@dataclass
+class AkumaReportingRules:
+    """How many rules applied to the SQL, and the measures a result column calculates."""
+
+    required_filters: int
+    enum_columns: int
+    unit_columns: int
+    measures: list[str]
+
+
+@dataclass
+class AkumaReportingReceipt:
+    """Every rule of the source's reporting contract that applies to the SQL holds,
+    and the SQL is fit to run in `timezone`.
+
+    This is no proof that the SQL answers the question. A receipt has a contract,
+    a time zone or both. Without a contract, its revision and hash are None.
+    """
+
+    verified: bool
+    checker: str
+    contract_revision: int | None
+    contract_hash: str | None
+    rules: AkumaReportingRules
+    timezone: str | None = None
+
+
+@dataclass
+class AkumaColumnEnum:
+    """The label of each stored code. An integer code is a decimal string."""
+
+    type: str
+    values: dict[str, str]
+
+
+@dataclass
+class AkumaColumnUnit:
+    """An amount in minor units. Divide by 10 to the power of `scale` for the major unit.
+
+    `currency` is the one currency of every row, and `currency_output` the
+    result column that holds the currency of each row.
+    """
+
+    unit: str
+    scale: int
+    currency_column: str | None = None
+    currency: str | None = None
+    currency_output: str | None = None
+
+
+@dataclass
+class AkumaColumnMetadata:
+    """What the reporting contract says about one result column.
+
+    Match it by `index`: names can repeat and can be empty. A column without an
+    entry is unknown, which does not mean that it has no unit or codes.
+    """
+
+    index: int
+    name: str
+    table: str | None = None
+    column: str | None = None
+    enum: AkumaColumnEnum | None = None
+    aggregate: str | None = None
+    measure: str | None = None
+    unit: AkumaColumnUnit | None = None
+
+
+class AkumaReportingContractEnum(TypedDict):
+    type: Literal["integer", "string"]
+    values: dict[str, str]
+
+
+class _ReportingContractUnitOptional(TypedDict, total=False):
+    currencyColumn: str
+    currency: str
+
+
+class AkumaReportingContractUnit(_ReportingContractUnitOptional):
+    unit: Literal["minor"]
+    scale: int
+
+
+class AkumaReportingContractColumn(TypedDict, total=False):
+    """Sets at least one member."""
+
+    enum: AkumaReportingContractEnum
+    unit: AkumaReportingContractUnit
+    timestamp: Literal["utc"]
+
+
+class AkumaReportingContractTable(TypedDict, total=False):
+    requiredFilters: list[str]
+    columns: dict[str, AkumaReportingContractColumn]
+
+
+class _ReportingContractMeasureOptional(TypedDict, total=False):
+    unit: str
+    description: str
+
+
+class AkumaReportingContractMeasure(_ReportingContractMeasureOptional):
+    table: str
+    expression: str
+
+
+class _ReportingContractOptional(TypedDict, total=False):
+    measures: dict[str, AkumaReportingContractMeasure]
+
+
+class AkumaReportingContract(_ReportingContractOptional):
+    """An owner's rules for the SQL of tenant answers, as the JSON document itself.
+
+    `tables` is keyed by schema (the database on MySQL and MariaDB) and then by
+    table name.
+    """
+
+    version: Literal[1]
+    tables: dict[str, dict[str, AkumaReportingContractTable]]
+
+
+@dataclass
+class AkumaReportingContractProblem:
+    """A problem or a warning. `path` is a JSON pointer into the contract."""
+
+    path: str
+    code: str
+
+
+@dataclass
+class AkumaSourceReportingContract:
+    """A stored contract in its normal form, which can differ from the upload.
+
+    `unchanged` is set by set_reporting_contract only: the stored content was
+    already the same.
+    """
+
+    source_id: str
+    dialect: str
+    format_version: int
+    contract_revision: int
+    contract_hash: str
+    contract: AkumaReportingContract
+    warnings: list[AkumaReportingContractProblem]
+    created_at: str
+    updated_at: str
+    unchanged: bool | None = None
+
+
+@dataclass
+class AkumaReportingContractValidation:
+    valid: bool
+    contract_hash: str
+    contract: AkumaReportingContract
+    warnings: list[AkumaReportingContractProblem]
+
+
+@dataclass
+class AkumaDraftReportingContract:
+    """What the activation of a draft does with the reporting contract.
+
+    `disposition` is "keep", "replace" or "remove". `contract`, in its normal form,
+    and `contract_hash` are set with "replace" only.
+    """
+
+    disposition: str
+    warnings: list[AkumaReportingContractProblem]
+    contract: AkumaReportingContract | None = None
+    contract_hash: str | None = None
+
+
+@dataclass
+class AkumaTenantPolicyDraft:
+    """The draft of a source.
+
+    It is never in force: only activate_tenant_policy_draft makes it the policy.
+    `draft_digest` names what would be activated. `base_policy_revision` and
+    `base_contract_revision` were live when the draft was saved, and are None for
+    none. `valid` says whether the policy and the contract fit the source as it is
+    now, and `problems` why not. A server that does not accept table scopes, or
+    changes to a contract, refuses to activate a valid draft that needs them.
+    `policy` can break the rules of a policy.
+    """
+
+    draft_id: str
+    draft_version: int
+    draft_digest: str
+    base_policy_revision: int | None
+    base_contract_revision: int | None
+    policy: AkumaTenantPolicyInput
+    reporting_contract: AkumaDraftReportingContract
+    valid: bool
+    problems: list[AkumaPolicyProblem]
+    warnings: list[AkumaTenantPolicyWarning]
+    updated_at: str
+
+
+@dataclass
 class AkumaInteractiveQueryResponse:
     """Response from the interactive Akuma query protocol.
 
@@ -261,7 +892,8 @@ class AkumaInteractiveQueryResponse:
     carry executed SQL. `confirmed_semantics` and `drifted_semantics` are set,
     possibly empty, on completed, rejected and abstained envelopes executed
     while confirmed lookup decodes were enabled, and None when the server omits
-    them.
+    them. `reporting` is set on a completed tenant answer whose source has a
+    reporting contract, and `column_metadata`, possibly empty, only with it.
     """
 
     status: str
@@ -274,6 +906,17 @@ class AkumaInteractiveQueryResponse:
     drifted_semantics: list[AkumaConfirmedDecodeDrift] | None = None
     tenant_scope: AkumaTenantScopeReceipt | None = None
     code: str | None = None
+    # Set on a completed tenant answer whose source has a reporting contract or whose
+    # token has a time zone. column_metadata, possibly empty, needs a contract.
+    reporting: AkumaReportingReceipt | None = None
+    column_metadata: list[AkumaColumnMetadata] | None = None
+    # Set with tenant_scope, unless the reply predates it.
+    row_bound: AkumaRowBound | None = None
+    # On completed tenant replies.
+    scope_summary: AkumaScopeSummary | None = None
+    # Set when the request asked for it. Keep it on your server with the reply. It
+    # is opaque, and only Kaizen can check its signature.
+    receipt: str | None = None
 
 
 @dataclass
@@ -285,14 +928,45 @@ class AkumaExplainResponse:
 
 
 @dataclass
+class AkumaColumnFacts:
+    """What the database's catalog says about a column.
+
+    `type_kind` is "base", "domain" or "other". `collation_deterministic`
+    applies to PostgreSQL only, and `unsigned` to integer columns of MySQL and
+    MariaDB. `unsigned` needs `key_evidence=1` on `set_schema`.
+    """
+
+    not_null: bool
+    type_kind: str
+    collation: str | None = None
+    collation_deterministic: bool | None = None
+    unsigned: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"notNull": self.not_null, "typeKind": self.type_kind}
+        if self.collation is not None:
+            payload["collation"] = self.collation
+        if self.collation_deterministic is not None:
+            payload["collationDeterministic"] = self.collation_deterministic
+        if self.unsigned is not None:
+            payload["unsigned"] = self.unsigned
+        return payload
+
+
+@dataclass
 class AkumaColumn:
-    """Schema column description for Akuma context."""
+    """Schema column description for Akuma context.
+
+    `facts` None means unknown. Reporting contracts and table scopes use `facts`
+    and never read `nullable`.
+    """
 
     name: str
     type: str
     nullable: bool = False
     description: str = ""
     examples: list[str] | None = None
+    facts: AkumaColumnFacts | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -303,6 +977,8 @@ class AkumaColumn:
         }
         if self.examples:
             payload["examples"] = self.examples
+        if self.facts is not None:
+            payload["facts"] = self.facts.to_dict()
         return payload
 
 
@@ -323,14 +999,51 @@ class AkumaForeignKey:
 
 
 @dataclass
+class AkumaTableFacts:
+    """Facts about the rows of a table. All four are required, also when a list is empty.
+
+    `ancestors` are the tables that this one inherits from or is a partition of, and
+    `partition_descendants` the partitions below it, at any depth.
+    `partition_descendants_complete` is False when a partition is missing from that
+    list. `key_gaps` can hold "primary_key_semantics" and "column_grants". On MySQL
+    and MariaDB the four are always [], False, [] and True.
+    """
+
+    ancestors: list[str]
+    ordinary_children: bool
+    partition_descendants: list[str]
+    partition_descendants_complete: bool
+    key_gaps: list[str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ancestors": self.ancestors,
+            "ordinaryChildren": self.ordinary_children,
+            "partitionDescendants": self.partition_descendants,
+            "partitionDescendantsComplete": self.partition_descendants_complete,
+        }
+        if self.key_gaps is not None:
+            payload["keyGaps"] = self.key_gaps
+        return payload
+
+
+@dataclass
 class AkumaTable:
-    """Schema table description for Akuma context."""
+    """Schema table description for Akuma context.
+
+    `unique_keys` lists the unique keys beside `primary_key` that the database
+    enforces for every row, each in key order. `facts` says whether the table's rows
+    can be read through another table. None means unknown, and a policy with
+    `table_scopes` then refuses the table. Both need `key_evidence=1` on `set_schema`.
+    """
 
     name: str
     columns: list[AkumaColumn]
     description: str = ""
     primary_key: list[str] | None = None
     foreign_keys: list[AkumaForeignKey] | None = None
+    unique_keys: list[list[str]] | None = None
+    facts: AkumaTableFacts | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -342,6 +1055,10 @@ class AkumaTable:
             payload["primaryKey"] = self.primary_key
         if self.foreign_keys:
             payload["foreignKeys"] = [fk.to_dict() for fk in self.foreign_keys]
+        if self.unique_keys is not None:
+            payload["uniqueKeys"] = self.unique_keys
+        if self.facts is not None:
+            payload["facts"] = self.facts.to_dict()
         return payload
 
 
@@ -376,13 +1093,18 @@ class AkumaSourcesResponse:
 
 @dataclass
 class AkumaSourceMutationResponse:
-    """Mutation response for Akuma source operations."""
+    """Mutation response for Akuma source operations.
+
+    `policy_warnings` names the tables of the source's tenant policy that an
+    uploaded schema no longer supports.
+    """
 
     status: str
     source_id: str | None = None
     tables: int | None = None
     source: AkumaSource | None = None
     already_existed: bool | None = None
+    policy_warnings: list[AkumaTenantPolicyWarning] | None = None
 
 
 AkumaSchemaResponse = AkumaSourceMutationResponse

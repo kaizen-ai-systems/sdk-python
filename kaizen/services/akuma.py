@@ -3,15 +3,19 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
-from collections.abc import Generator, Iterable, Mapping
-from contextlib import suppress
-from typing import Any
+import socket
+import threading
+from collections.abc import Awaitable, Generator, Iterator, Mapping
+from contextlib import contextmanager, nullcontext, suppress
+from typing import Any, Callable, Literal, NamedTuple, cast
 from urllib.parse import quote, urlencode
 
-from .._types import QueryMode, SQLDialect
-from ..errors import KaizenError
+from .._types import AkumaTruncation, QueryMode, SQLDialect
+from ..errors import KaizenError, KaizenResultTruncatedError
 from ..http import HttpClient
 from ..models import (
+    AKUMA_CODE_JOIN_FANOUT_UNPROVEN,
+    AkumaActivatedTenantPolicy,
     AkumaActiveConfirmedDecode,
     AkumaAlertEvent,
     AkumaAlertEventsResponse,
@@ -21,6 +25,10 @@ from ..models import (
     AkumaCheckConfirmedDecodeResponse,
     AkumaClarification,
     AkumaClarificationOption,
+    AkumaClarificationReply,
+    AkumaColumnEnum,
+    AkumaColumnMetadata,
+    AkumaColumnUnit,
     AkumaConfirmConfirmedDecodeRequest,
     AkumaConfirmedDecodeCheck,
     AkumaConfirmedDecodeColumn,
@@ -32,14 +40,17 @@ from ..models import (
     AkumaConfirmedDecodeTarget,
     AkumaConfirmedDecodeWarning,
     AkumaConfirmedSemantic,
+    AkumaContractIdentity,
     AkumaCreateAlertRequest,
     AkumaCreateMetricDefinitionResponse,
     AkumaCreateSavedQueryRequest,
     AkumaCurationInput,
     AkumaCurationResponse,
     AkumaCurationRule,
+    AkumaDraftReportingContract,
     AkumaEvaluateAlertRequest,
     AkumaExplainResponse,
+    AkumaFollowUp,
     AkumaForgetMetricDefinitionResponse,
     AkumaInteractiveQueryResponse,
     AkumaListConfirmedDecodesResponse,
@@ -56,29 +67,57 @@ from ..models import (
     AkumaMetricReadBack,
     AkumaMetricReadBackField,
     AkumaMetricRecipe,
+    AkumaPolicyChange,
+    AkumaPolicyDiff,
+    AkumaPolicyProblem,
+    AkumaPolicyReplayBundle,
+    AkumaPolicyReplayEngine,
+    AkumaPolicyReplayReport,
+    AkumaPolicyReplayRequest,
+    AkumaPolicyReview,
     AkumaProvenance,
     AkumaProvenanceAggregations,
     AkumaProvenanceFilter,
     AkumaProvenanceJoin,
     AkumaProvenanceProjection,
     AkumaProvenanceWarning,
+    AkumaQueryExecution,
     AkumaQueryResponse,
+    AkumaRebound,
+    AkumaReportingContract,
+    AkumaReportingContractProblem,
+    AkumaReportingContractValidation,
+    AkumaReportingReceipt,
+    AkumaReportingRules,
+    AkumaRestoredTenantPolicy,
     AkumaRevokeConfirmedDecodeRequest,
+    AkumaRowBound,
     AkumaRunSavedQueryRequest,
+    AkumaSavedPolicyTestCase,
+    AkumaSavedPolicyTestCaseInput,
     AkumaSavedQueriesResponse,
     AkumaSavedQuery,
     AkumaSavedQueryRun,
     AkumaSchemaResponse,
     AkumaSource,
     AkumaSourceMutationResponse,
+    AkumaSourceReportingContract,
     AkumaSourcesResponse,
     AkumaSourceTenantPolicy,
+    AkumaStreamResult,
     AkumaSuggestConfirmedDecodesRequest,
     AkumaSuggestConfirmedDecodesResponse,
     AkumaSuggestedInlineCandidate,
     AkumaSuggestedLookupCandidate,
     AkumaTable,
+    AkumaTableResolution,
+    AkumaTableScope,
+    AkumaTenantPolicyDraft,
     AkumaTenantPolicyInput,
+    AkumaTenantPolicyValidation,
+    AkumaTenantPolicyVersion,
+    AkumaTenantPolicyVersionList,
+    AkumaTenantPolicyWarning,
     AkumaTenantScopeReceipt,
     AkumaTenantTokenRequest,
     AkumaTenantTokenResponse,
@@ -86,9 +125,36 @@ from ..models import (
     AkumaUnansweredQuestionsResponse,
     AkumaUpdateAlertRequest,
     AkumaUpdateSavedQueryRequest,
+    AkumaVerifiedResult,
     AkumaVerifySavedQueryRequest,
+    AkumaVersionReportingContract,
+    AkumaViaScope,
     Guardrails,
 )
+from ._akuma_receipt import parse_scope_summary, valid_receipt, valid_scope_summary
+from ._akuma_replay import (
+    bundle_body,
+    parse_engine,
+    parse_report,
+    parse_saved_case,
+    parse_saved_cases,
+    request_body,
+    saved_case_body,
+)
+from ._akuma_stream import (
+    StreamRun,
+    dict_rows,
+    not_idle,
+    require_async_connection,
+    require_sync_connection,
+    require_timezone,
+    stream_mysql,
+    stream_mysql_async,
+    stream_postgres,
+    timezone_errors,
+    unique_columns,
+)
+from ._akuma_turns import is_stateless_token, parse_clarification_ref, valid_stateless_form
 
 
 class AkumaClient:
@@ -130,40 +196,79 @@ class AkumaClient:
         tenant_id: str,
         rls_setting: str | None = None,
         timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run an original tenant-scoped reply on an idle DB-API connection.
 
-        The reply's checker selects PostgreSQL, or MySQL and MariaDB.
+        The reply's checker selects PostgreSQL, or MySQL and MariaDB. Prefer
+        `execute_verified_result`, which also says whether the rows are complete.
+        This method raises KaizenResultTruncatedError when a row probe shows that
+        they are not.
+
+        `expected_reporting_contract_hash` refuses a reply that was not checked
+        against the reporting contract with that hash, and `expected_timezone` a
+        reply whose time zone is not that one. A reply with a time zone runs in
+        it, on a psycopg or psycopg2 connection only.
+
+        The runner closes the connection when it cannot tell that the transaction
+        has ended.
         """
-        sql = _verified_sql(reply, tenant_id, rls_setting, timeout_ms)
-        if _is_mysql(reply):
-            return _run_mysql(conn, sql, timeout_ms)
-        _require_idle(conn, "execute_verified")
+        return _complete_rows(self.execute_verified_result(
+            reply, conn, tenant_id=tenant_id, rls_setting=rls_setting, timeout_ms=timeout_ms,
+            expected_reporting_contract_hash=expected_reporting_contract_hash,
+            expected_timezone=expected_timezone,
+        ))
+
+    def execute_verified_result(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaVerifiedResult:
+        """Run a reply as `execute_verified` does and report whether the row cap was reached.
+
+        It never returns more than `row_cap` rows.
+        """
+        sql, mysql, bound, timezone = _verified_query(
+            reply, tenant_id, rls_setting, timeout_ms, expected_reporting_contract_hash,
+            expected_timezone,
+        )
+        if mysql:
+            return _bound_rows(bound, _run_mysql(conn, sql, timeout_ms, bound))
+        _require_timezone_driver(conn, timezone)
+        _require_idle(conn)
         autocommit = bool(getattr(conn, "autocommit", False))
         cur = conn.cursor()
         try:
             cur.execute("BEGIN READ ONLY" if autocommit else "SET TRANSACTION READ ONLY")
             cur.execute(_DBAPI_TIMEOUT, (f"{timeout_ms}ms",))
+            if timezone is not None:
+                with timezone_errors():
+                    cur.execute(_DBAPI_TIMEZONE, (timezone,))
+                require_timezone(_only_value(dict_rows(cur, cur.fetchall())), timezone)
             if rls_setting:
                 cur.execute(_DBAPI_RLS, (rls_setting, tenant_id))
-            cur.execute(sql)
-            rows = _dict_rows(cur, cur.fetchall())
+            cur.execute(sql, **_unprepared(conn, cur))
+            rows = _allowed_rows(bound, dict_rows(cur, _fetch(cur, bound)))
             if autocommit:
                 cur.execute("COMMIT")
             else:
                 conn.commit()
-        except BaseException:
-            # Cleanup failures must not replace the error that caused them.
-            with suppress(BaseException):
-                if autocommit:
-                    cur.execute("ROLLBACK")
-                else:
-                    conn.rollback()
+        except BaseException as exc:
+            _roll_back(
+                conn, exc, lambda: cur.execute("ROLLBACK") if autocommit else conn.rollback()
+            )
             with suppress(BaseException):
                 cur.close()
             raise
         cur.close()
-        return rows
+        return _bound_rows(bound, rows)
 
     async def execute_verified_async(
         self,
@@ -173,43 +278,94 @@ class AkumaClient:
         tenant_id: str,
         rls_setting: str | None = None,
         timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run on an idle asyncpg or psycopg async connection, or on aiomysql
-        for a MySQL or MariaDB reply."""
-        sql = _verified_sql(reply, tenant_id, rls_setting, timeout_ms)
-        if _is_mysql(reply):
-            return await _run_mysql_async(conn, sql, timeout_ms)
+        for a MySQL or MariaDB reply. The options are those of execute_verified. Prefer
+        `execute_verified_result_async`."""
+        return _complete_rows(await self.execute_verified_result_async(
+            reply, conn, tenant_id=tenant_id, rls_setting=rls_setting, timeout_ms=timeout_ms,
+            expected_reporting_contract_hash=expected_reporting_contract_hash,
+            expected_timezone=expected_timezone,
+        ))
+
+    async def execute_verified_result_async(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaVerifiedResult:
+        """`execute_verified_result` for the connections of `execute_verified_async`."""
+        sql, mysql, bound, timezone = _verified_query(
+            reply, tenant_id, rls_setting, timeout_ms, expected_reporting_contract_hash,
+            expected_timezone,
+        )
+        if mysql:
+            return _bound_rows(bound, await _run_mysql_async(conn, sql, timeout_ms, bound))
+        _require_timezone_driver(conn, timezone)
         if callable(getattr(conn, "fetch", None)) and callable(getattr(conn, "transaction", None)):
             in_transaction = getattr(conn, "is_in_transaction", None)
             if callable(in_transaction) and in_transaction():
-                raise _not_idle("execute_verified_async")
-            original = None
+                raise not_idle()
+            transaction = conn.transaction(readonly=True)
             try:
-                async with conn.transaction(readonly=True):
-                    try:
-                        await conn.execute(
-                            "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
-                            f"{timeout_ms}ms",
-                        )
-                        if rls_setting:
-                            await conn.execute(
-                                "SELECT pg_catalog.set_config($1, $2, true)", rls_setting, tenant_id
-                            )
-                        records = await conn.fetch(sql)
-                        if records:
-                            # Record.keys() repeats a duplicate name. dict() drops it.
-                            _unique_columns(records[0].keys())
-                        return [dict(record) for record in records]
-                    except BaseException as exc:
-                        original = exc
-                        raise
-            except BaseException:
-                # A failing transaction.__aexit__ must not replace the query error.
-                if original is not None:
-                    raise original
+                await transaction.__aenter__()
+            except BaseException as exc:
+                # The server can still run a BEGIN that the client gave up on.
+                if not isinstance(exc, Exception) or isinstance(
+                    exc, (TimeoutError, asyncio.TimeoutError)
+                ):
+                    await _close_async(conn)
                 raise
+            try:
+                await conn.execute(
+                    "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
+                    f"{timeout_ms}ms",
+                )
+                if timezone is not None:
+                    with timezone_errors():
+                        name = await conn.fetchval(
+                            "SELECT pg_catalog.set_config('TimeZone', $1, true)", timezone
+                        )
+                    require_timezone(name, timezone)
+                if rls_setting:
+                    await conn.execute(
+                        "SELECT pg_catalog.set_config($1, $2, true)", rls_setting, tenant_id
+                    )
+                # The statement cache behind fetch() and cursor() could hold the same text
+                # from before the session's time zone changed. A wrapper can lack prepare()
+                # and cursor().
+                prepare, statement = getattr(conn, "prepare", None), None
+                if callable(prepare):
+                    # Without a name nothing of it stays on the server.
+                    unnamed = {"name": ""} if "name" in _parameters(prepare) else {}
+                    statement = await prepare(sql, **unnamed)
+                if bound is not None and callable(getattr(conn, "cursor", None)):
+                    # A cursor binds the same SQL to a portal. PostgreSQL stops at the
+                    # count it is asked for, and uses no parallel workers.
+                    cursor = await (statement.cursor() if statement else conn.cursor(sql))
+                    records = await cursor.fetch(bound.sql_limit + 1)
+                else:
+                    # There is no count to stop at. The rows are counted below.
+                    records = await (statement.fetch() if statement else conn.fetch(sql))
+                if records:
+                    # Record.keys() repeats a duplicate name. dict() drops it.
+                    unique_columns(records[0].keys())
+                rows = _allowed_rows(bound, [dict(record) for record in records])
+                await transaction.__aexit__(None, None, None)
+            except BaseException as exc:
+                details = type(exc), exc, exc.__traceback__
+                await _roll_back_async(conn, exc, lambda: transaction.__aexit__(*details))
+                raise
+            return _bound_rows(bound, rows)
 
-        _require_idle(conn, "execute_verified_async")
+        _require_idle(conn)
         autocommit = bool(getattr(conn, "autocommit", False))
         cur = conn.cursor()
         if inspect.isawaitable(cur):
@@ -217,25 +373,122 @@ class AkumaClient:
         try:
             await cur.execute("BEGIN READ ONLY" if autocommit else "SET TRANSACTION READ ONLY")
             await cur.execute(_DBAPI_TIMEOUT, (f"{timeout_ms}ms",))
+            if timezone is not None:
+                with timezone_errors():
+                    await cur.execute(_DBAPI_TIMEZONE, (timezone,))
+                require_timezone(_only_value(dict_rows(cur, await cur.fetchall())), timezone)
             if rls_setting:
                 await cur.execute(_DBAPI_RLS, (rls_setting, tenant_id))
-            await cur.execute(sql)
-            rows = _dict_rows(cur, await cur.fetchall())
+            await cur.execute(sql, **_unprepared(conn, cur))
+            rows = _allowed_rows(bound, dict_rows(cur, await _fetch(cur, bound)))
             if autocommit:
                 await cur.execute("COMMIT")
             else:
                 await conn.commit()
-        except BaseException:
-            with suppress(BaseException):
-                if autocommit:
-                    await cur.execute("ROLLBACK")
-                else:
-                    await conn.rollback()
+        except BaseException as exc:
+            await _roll_back_async(
+                conn, exc, lambda: cur.execute("ROLLBACK") if autocommit else conn.rollback()
+            )
             with suppress(BaseException):
                 await cur.close()
             raise
         await cur.close()
-        return rows
+        return _bound_rows(bound, rows)
+
+    def execute_verified_stream(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        on_rows: Callable[[list[dict[str, Any]]], Any],
+        rls_setting: str | None = None,
+        timeout_ms: int = 30000,
+        batch_rows: int = 1000,
+        stream_cursor: Any = None,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaStreamResult:
+        """`execute_verified_stream_async` on a PyMySQL connection.
+
+        No other synchronous connection can stream. The connection must have been
+        opened with `read_timeout`. During the run that timeout is no longer than what
+        is left of `timeout_ms`. Nothing can interrupt `on_rows`: a run whose sink
+        returns too late fails then.
+        """
+        _require_batch_rows(batch_rows)
+        return self._stream(
+            reply, conn, tenant_id, on_rows, rls_setting, timeout_ms, batch_rows, stream_cursor,
+            expected_reporting_contract_hash, expected_timezone,
+        )
+
+    # Takes any positive batch_rows, for tests.
+    def _stream(
+        self, reply: AkumaInteractiveQueryResponse, conn: Any, tenant_id: str,
+        on_rows: Callable[[list[dict[str, Any]]], Any], rls_setting: str | None,
+        timeout_ms: int, batch_rows: int, stream_cursor: Any,
+        expected_hash: str | None = None, expected_timezone: str | None = None,
+    ) -> AkumaStreamResult:
+        sql, mysql, bound, timezone = _stream_query(
+            reply, tenant_id, rls_setting, timeout_ms, expected_hash, expected_timezone, on_rows
+        )
+        require_sync_connection(conn, mysql, stream_cursor)
+        _refuse_multiple_statements(conn)
+        run = StreamRun(bound.cap, bound.sql_limit, batch_rows, timeout_ms, on_rows)
+        stream_mysql(run, conn, _mysql_steps(sql, timeout_ms, bound), sql, stream_cursor)
+        return _stream_result(run, bound)
+
+    async def execute_verified_stream_async(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        on_rows: Callable[[list[dict[str, Any]]], Any],
+        rls_setting: str | None = None,
+        timeout_ms: int = 30000,
+        batch_rows: int = 1000,
+        stream_cursor: Any = None,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaStreamResult:
+        """Run a reply on an idle connection and give its rows to `on_rows` in batches.
+
+        This is how to run a reply whose `row_bound.cap` is above 1,000. The rows are
+        final only when this returns. If it raises, discard every row that `on_rows`
+        got. `on_rows` gets a list of at most `batch_rows` rows (100 to 5,000) and may
+        be async. The next batch is read after it finished. `timeout_ms` limits the
+        whole run, the time in `on_rows` included. When it ends, or the caller is
+        cancelled, an async `on_rows` is cancelled and the connection is closed.
+
+        PostgreSQL needs an asyncpg connection, or an async psycopg 3 connection in
+        autocommit mode. MySQL and MariaDB need an aiomysql connection and
+        `stream_cursor=aiomysql.SSCursor`.
+        """
+        _require_batch_rows(batch_rows)
+        return await self._stream_async(
+            reply, conn, tenant_id, on_rows, rls_setting, timeout_ms, batch_rows, stream_cursor,
+            expected_reporting_contract_hash, expected_timezone,
+        )
+
+    # Takes any positive batch_rows, for tests.
+    async def _stream_async(
+        self, reply: AkumaInteractiveQueryResponse, conn: Any, tenant_id: str,
+        on_rows: Callable[[list[dict[str, Any]]], Any], rls_setting: str | None,
+        timeout_ms: int, batch_rows: int, stream_cursor: Any,
+        expected_hash: str | None = None, expected_timezone: str | None = None,
+    ) -> AkumaStreamResult:
+        sql, mysql, bound, timezone = _stream_query(
+            reply, tenant_id, rls_setting, timeout_ms, expected_hash, expected_timezone, on_rows
+        )
+        require_async_connection(conn, mysql, stream_cursor)
+        run = StreamRun(bound.cap, bound.sql_limit, batch_rows, timeout_ms, on_rows)
+        if mysql:
+            steps = _mysql_steps(sql, timeout_ms, bound)
+            await stream_mysql_async(run, conn, steps, sql, stream_cursor)
+        else:
+            await stream_postgres(run, conn, sql, tenant_id, rls_setting, timezone)
+        return _stream_result(run, bound)
 
     def query_interactive(
         self,
@@ -246,10 +499,24 @@ class AkumaClient:
         guardrails: Guardrails | None = None,
         source_id: str | None = None,
         metric_action: str | None = None,
+        execution: AkumaQueryExecution | None = None,
+        receipts: Literal["signed"] | None = None,
+        clarifications: Literal["stateless"] | None = None,
+        clarification_reply: AkumaClarificationReply | None = None,
+        follow_up: AkumaFollowUp | None = None,
     ) -> AkumaInteractiveQueryResponse:
         """Run a fresh query through the interactive Akuma protocol.
 
-        To consume a needs_clarification response, use `consume_clarification`.
+        `execution`, `receipts`, `clarifications`, `clarification_reply` and
+        `follow_up` are for tenant tokens and are sent only when you pass them.
+        `receipts="signed"` asks for a receipt with a completed reply.
+        `clarifications="stateless"` lets Kai return two or three choices when the
+        question could mean different things. A clarified answer is two billed
+        questions. `follow_up_from` builds `follow_up` from an earlier reply.
+
+        Answer a needs_clarification response with `consume_clarification` or, when
+        its kind is tenant_stateless, by passing the arguments that
+        `answer_clarification` builds.
         """
         payload: dict[str, Any] = {
             "dialect": dialect,
@@ -265,26 +532,124 @@ class AkumaClient:
 
         if metric_action is not None:
             payload["metricAction"] = metric_action
+        if execution is not None:
+            payload["execution"] = execution.to_dict()
+        if receipts is not None:
+            payload["receipts"] = receipts
+        if clarifications is not None:
+            payload["clarifications"] = clarifications
+        if clarification_reply is not None:
+            payload["clarificationReply"] = clarification_reply.to_dict()
+        if follow_up is not None:
+            payload["followUp"] = follow_up.to_dict()
 
         result = self._http.post("/v1/akuma/queries/interactive", payload)
         return self._parse_interactive_response(result)
+
+    def verify_tenant_sql(
+        self,
+        sql: str,
+        dialect: Literal["postgres", "mysql"],
+        *,
+        max_rows: int | None = None,
+        execution: AkumaQueryExecution | None = None,
+        rebound: AkumaRebound | None = None,
+    ) -> AkumaInteractiveQueryResponse:
+        """Prove SQL that you already have for the tenant of the client's token.
+
+        The token must have been minted with `allow_sql_verify`. Kaizen does not run
+        the SQL. A proven statement comes back completed, as a query reply does, and
+        `execute_verified_result` runs it, or a streaming runner when `row_bound.cap`
+        is above 1,000. A refused one comes back abstained with a `code`. A completed
+        reply that is not for this request is an INVALID_RESPONSE. Verification is not
+        permission to run SQL that an end user wrote.
+
+        `max_rows` is the row cap, up to the token's ceiling. None and 0 ask for 1,000.
+
+        `rebound` asks for a new LIMIT, for the `max_rows` of this request, in place
+        of the one that Kai added to `sql`. Another LIMIT is part of the query, and the
+        server answers 409 with the code `row_bound_fixed`.
+        """
+        if (
+            not _tenant_text(sql)
+            or not _tenant_text(dialect)
+            or (max_rows is not None and (type(max_rows) is not int or max_rows < 0))
+            or (rebound is not None
+                and not str(getattr(rebound, "receipt", "")).startswith("kzr_v1."))
+        ):
+            raise KaizenError("invalid tenant SQL verification request", code="INVALID_REQUEST")
+        payload: dict[str, Any] = {"sql": sql, "dialect": dialect}
+        if max_rows is not None:
+            payload["maxRows"] = max_rows
+        if execution is not None:
+            payload["execution"] = execution.to_dict()
+        if rebound is not None:
+            payload["rebound"] = rebound.to_dict()
+        probe = execution is not None and execution.row_probe is True
+        zoned = execution is not None and execution.session_timezone is True
+        cap = max_rows or _DEFAULT_ROW_CAP  # 0 asks for the default too
+        if not probe:
+            cap = min(cap, _DEFAULT_ROW_CAP)
+        result = self._http.post("/v1/akuma/queries/verify", payload)
+        reply = self._parse_interactive_response(result)
+        # The parser has checked each member and that they match each other. What is
+        # left is that they prove this SQL on the terms of this request.
+        scope, bound = reply.tenant_scope, reply.row_bound
+        # A verification runs nothing, so no transaction can be behind its proof. A
+        # time zone needs the caller's word that the SQL will run in it.
+        checker = None if scope is None else _TENANT_SCOPE_CHECKERS[scope.checker]
+        proven: str | None = sql
+        if rebound is not None and bound is not None:
+            # Only the number after the last LIMIT may change. Nothing may follow it.
+            head, limit, count = sql.rpartition(" LIMIT ")
+            replaceable = limit and re.fullmatch(r"[1-9][0-9]*", count)
+            proven = f"{head} LIMIT {bound.sql_limit}" if replaceable else None
+        if reply.status == "completed" and not (
+            reply.result is not None
+            and reply.result.sql == proven
+            and checker is not None
+            and bound is not None
+            and reply.scope_summary is not None
+            and not checker.db_txn
+            and (zoned or not checker.session_tz)
+            and dialect.lower() == ("mysql" if checker.mysql else "postgres")
+            and bound.source == ("saved" if rebound is None else "injected")
+            and bound.rebound is (rebound is not None)
+            and bound.cap == cap
+            and bound.probe_requested is probe
+        ):
+            raise KaizenError(
+                "completed verification does not match the request",
+                code="INVALID_RESPONSE",
+                data=result,
+            )
+        return reply
 
     def consume_clarification(
         self,
         clarification_token: str,
         option_id: str,
         idempotency_key: str,
+        *,
+        execution: AkumaQueryExecution | None = None,
     ) -> AkumaInteractiveQueryResponse:
         """Consume a previously-issued clarification by selecting an option.
 
         `idempotency_key` is required and is sent as the Idempotency-Key
         header. First successful consume wins; same-key retries replay the
         persisted result; different-key retries are rejected with a 409
-        KaizenError.
+        KaizenError. `execution` repeats the declaration of the query: the API needs
+        it here too.
         """
         if not isinstance(clarification_token, str) or clarification_token.strip() == "":
             raise KaizenError(
                 "clarification_token is required", code="INVALID_REQUEST"
+            )
+        if is_stateless_token(clarification_token):
+            raise KaizenError(
+                "this clarification is stateless: answer it with answer_clarification "
+                "and query_interactive",
+                code="INVALID_REQUEST",
             )
         if not isinstance(option_id, str) or option_id.strip() == "":
             raise KaizenError("option_id is required", code="INVALID_REQUEST")
@@ -292,10 +657,12 @@ class AkumaClient:
             raise KaizenError(
                 "idempotency_key is required for consume", code="INVALID_REQUEST"
             )
-        body = {
+        body: dict[str, Any] = {
             "clarificationToken": clarification_token,
             "optionId": option_id,
         }
+        if execution is not None:
+            body["execution"] = execution.to_dict()
         result = self._http.request(
             "POST",
             "/v1/akuma/queries/interactive",
@@ -458,9 +825,15 @@ class AkumaClient:
 
         if "code" in result and not isinstance(result["code"], str):
             raise KaizenError("invalid interactive response code", code="INVALID_RESPONSE")
-        if status == "completed" and result.get("code") == "tenant_scope_unproven":
+        if status == "completed" and result.get("code") in (
+            "tenant_scope_unproven", "row_bound_unproven", "reporting_contract_unproven"
+        ):
             raise KaizenError(
-                "completed query cannot have unproven tenant scope", code="INVALID_RESPONSE"
+                "completed query cannot have an unproven code", code="INVALID_RESPONSE"
+            )
+        if status == "completed" and result.get("code") == AKUMA_CODE_JOIN_FANOUT_UNPROVEN:
+            raise KaizenError(
+                "completed query cannot have unproven totals", code="INVALID_RESPONSE"
             )
         tenant_scope = None
         if "tenantScope" in result:
@@ -472,11 +845,30 @@ class AkumaClient:
                 raise KaizenError(
                     "invalid interactive tenantScope", code="INVALID_RESPONSE", data=result
                 ) from error
+        try:
+            row_bound = _parse_row_bound(result, tenant_scope)
+        except ValueError as error:
+            raise KaizenError(
+                "invalid interactive rowBound", code="INVALID_RESPONSE", data=result
+            ) from error
+        scope_summary = None
+        if "scopeSummary" in result:
+            try:
+                if tenant_scope is None:
+                    raise ValueError("scopeSummary requires tenantScope")
+                scope_summary = parse_scope_summary(result["scopeSummary"])
+            except ValueError as error:
+                raise KaizenError(
+                    "invalid interactive scopeSummary", code="INVALID_RESPONSE", data=result
+                ) from error
 
-        return AkumaInteractiveQueryResponse(
+        response = AkumaInteractiveQueryResponse(
             status=status,
             code=result.get("code"),
             tenant_scope=tenant_scope,
+            row_bound=row_bound,
+            scope_summary=scope_summary,
+            receipt=result.get("receipt"),
             result=parsed_result,
             clarification=parsed_clarification,
             provenance=parsed_provenance,
@@ -485,6 +877,26 @@ class AkumaClient:
             confirmed_semantics=parsed_confirmed,
             drifted_semantics=parsed_drifted,
         )
+        try:
+            _parse_reporting(result, response)
+        except (KeyError, TypeError, ValueError) as error:
+            raise KaizenError(
+                "invalid interactive reporting or columnMetadata",
+                code="INVALID_RESPONSE",
+                data=result,
+            ) from error
+        if "receipt" in result and (
+            tenant_scope is None
+            or parsed_result is None
+            or not valid_receipt(
+                response.receipt, parsed_result.sql, tenant_scope.checker,
+                _TENANT_SCOPE_CHECKERS[tenant_scope.checker].mysql, row_bound, response.reporting,
+            )
+        ):
+            raise KaizenError(
+                "invalid interactive receipt", code="INVALID_RESPONSE", data=result
+            )
+        return response
 
     @staticmethod
     def _parse_provenance(payload: dict[str, Any]) -> AkumaProvenance:
@@ -648,6 +1060,7 @@ class AkumaClient:
                     id=opt_id,
                     label=opt_label,
                     description=opt_description,
+                    ref=parse_clarification_ref(entry.get("ref")),
                 )
             )
         expires_at = payload.get("expiresAt")
@@ -666,7 +1079,7 @@ class AkumaClient:
                 candidates = [_parse_metric_candidate(entry) for entry in entries]
             except (KeyError, TypeError, ValueError, AttributeError) as error:
                 raise _metric_response_error(raw) from error
-        return AkumaClarification(
+        clarification = AkumaClarification(
             clarification_token=token,
             question=question,
             options=options,
@@ -674,6 +1087,11 @@ class AkumaClient:
             kind=payload.get("kind"),
             metric_candidates=candidates,
         )
+        if not valid_stateless_form(clarification):
+            raise KaizenError(
+                "invalid stateless clarification", code="INVALID_RESPONSE", data=raw
+            )
+        return clarification
 
     @staticmethod
     def _parse_query_response(result: dict[str, Any]) -> AkumaQueryResponse:
@@ -845,36 +1263,364 @@ class AkumaClient:
         return _parse_tenant_policy(self._http.get(_tenant_path(source_id, "tenant-policy")))
 
     def upsert_tenant_policy(
-        self, source_id: str, policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy
+        self,
+        source_id: str,
+        policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy,
+        *,
+        expected_revision: int | None = None,
     ) -> AkumaSourceTenantPolicy:
-        """Replace the policy and invalidate earlier tenant tokens."""
+        """Replace the policy and invalidate earlier tenant tokens.
+
+        `expected_revision` is the `policy_revision` that was read, and 0 means that the
+        source has no policy. When it is not the live one, the error has status 409 and
+        `code: tenant_policy_conflict` in its `data`, and nothing changes: read the
+        policy again. A server without this check returns HTTP 400. Do not send the
+        policy again without it.
+        """
         path = _tenant_path(source_id, "tenant-policy")
-        if isinstance(policy, AkumaSourceTenantPolicy):
-            policy = policy.to_input()
-        if not isinstance(policy, AkumaTenantPolicyInput):
-            raise KaizenError("tenant policy is required", code="INVALID_REQUEST")
-        payload = policy.to_dict()
-        if not _valid_tenant_policy(payload):
-            raise KaizenError("invalid tenant policy", code="INVALID_REQUEST")
+        payload = _tenant_policy_payload(policy)
+        if expected_revision is not None:
+            payload["expectedRevision"] = _revision(expected_revision, 0)
         return _parse_tenant_policy(self._http.request("PUT", path, payload))
+
+    def validate_tenant_policy(
+        self, source_id: str, policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy
+    ) -> AkumaTenantPolicyValidation:
+        """Check a policy as upsert_tenant_policy would, and store nothing.
+
+        Tokens stay valid. The problems of an invalid policy with `table_scopes` are
+        in the error's `data`.
+        """
+        path = _tenant_path(source_id, "tenant-policy/validate")
+        result = self._http.post(path, _tenant_policy_payload(policy))
+        try:
+            if not isinstance(result, dict) or result.get("valid") is not True:
+                raise ValueError("invalid validation")
+            return AkumaTenantPolicyValidation(
+                valid=True,
+                policy=AkumaTenantPolicyInput(
+                    **_parse_tenant_policy_fields(_cd_required_object(result, "policy"))
+                ),
+                resolution=[
+                    _parse_table_resolution(entry)
+                    for entry in _confirmed_entries(result, "resolution")
+                ],
+                warnings=_parse_policy_warnings(result),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise KaizenError(
+                "invalid tenant policy validation response", code="INVALID_RESPONSE"
+            ) from error
 
     def delete_tenant_policy(self, source_id: str) -> None:
         """Remove the policy. A successful delete has no body."""
         path = _tenant_path(source_id, "tenant-policy")
         self._http.delete_no_content(path)
 
+    def list_tenant_policy_versions(
+        self, source_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> AkumaTenantPolicyVersionList:
+        """List the policies that were live, the newest first.
+
+        `limit` is 1-100, and 50 by default. `before` is the `next_before` of the
+        previous page.
+        """
+        path = _tenant_path(source_id, "tenant-policy/versions")
+        if limit is not None and (not _count(limit, 1) or limit > 100):
+            raise KaizenError("invalid tenant policy versions page", code="INVALID_REQUEST")
+        page = {"limit": limit, "before": None if before is None else _revision(before)}
+        query = urlencode({k: v for k, v in page.items() if v is not None})
+        result = self._http.get(path + ("?" + query if query else ""))
+        try:
+            return AkumaTenantPolicyVersionList(
+                versions=[
+                    _parse_policy_version(entry) for entry in _confirmed_entries(result, "versions")
+                ],
+                next_before=_cd_int(result, "nextBefore") if "nextBefore" in result else None,
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise _policy_response_error("versions") from error
+
+    def get_tenant_policy_version(self, source_id: str, revision: int) -> AkumaTenantPolicyVersion:
+        """Read one version with its policy."""
+        result = self._http.get(_policy_version_path(source_id, revision))
+        try:
+            version = _parse_policy_version(result)
+            if version.policy_revision != revision or (version.policy is None) != (
+                version.event == "deleted"
+            ):
+                raise ValueError("another version, or one without its policy")
+            return version
+        except (KeyError, TypeError, ValueError) as error:
+            raise _policy_response_error("version") from error
+
+    def diff_tenant_policy_versions(
+        self, source_id: str, from_: int | str, to: int | str
+    ) -> AkumaPolicyDiff:
+        """List what changes from one policy to the other.
+
+        Each of them is a policy revision, "live" or "draft".
+        """
+        path = _tenant_path(source_id, "tenant-policy/versions/diff")
+        sides = [
+            str(side if side in ("live", "draft") else _revision(side)) for side in (from_, to)
+        ]
+        result = self._http.get(path + "?" + urlencode({"from": sides[0], "to": sides[1]}))
+        try:
+            changes = [_parse_policy_change(item) for item in _confirmed_entries(result, "changes")]
+            if [result["from"], result["to"]] != sides:
+                raise ValueError("another comparison")
+            return AkumaPolicyDiff(from_=sides[0], to=sides[1], changes=changes)
+        except (KeyError, TypeError, ValueError) as error:
+            raise _policy_response_error("diff") from error
+
+    def restore_tenant_policy_version(
+        self,
+        source_id: str,
+        revision: int,
+        *,
+        expected_policy_revision: int,
+        expected_contract_revision: int,
+        clear_table_scopes: bool = False,
+        reviewed: AkumaPolicyReview | None = None,
+    ) -> AkumaRestoredTenantPolicy:
+        """Make the policy of an earlier version the live one.
+
+        It is stored as a new revision, so every earlier tenant token becomes invalid.
+        The reporting contract stays as it is. The expected revisions are the live ones
+        that were read, and 0 means that there is none. When one is not the live one,
+        the error has status 409 and nothing changes: read both again.
+        `clear_table_scopes` lets a version without table scopes remove those of the
+        live policy. A version that has scopes returns HTTP 400 with it.
+        """
+        path = _policy_version_path(source_id, revision, "/restore")
+        payload = _reviewed_write(expected_policy_revision, expected_contract_revision, reviewed)
+        if not isinstance(clear_table_scopes, bool):
+            raise KaizenError("clear_table_scopes must be a boolean", code="INVALID_REQUEST")
+        if clear_table_scopes:
+            payload["clearTableScopes"] = True
+        result = self._http.post(path, payload)
+        try:
+            if _cd_int(result, "restoredFromRevision") != revision:
+                raise ValueError("another version")
+            return AkumaRestoredTenantPolicy(
+                restored_from_revision=revision,
+                contract_kept=_parse_contract_identity(result["contractKept"]),
+                **_parse_written_policy(result),
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise _policy_response_error("restore") from error
+
+    def get_tenant_policy_draft(self, source_id: str) -> AkumaTenantPolicyDraft:
+        """Read the source's draft, and check it against what is live now.
+
+        A source without a draft raises a KaizenError with status 404.
+        """
+        return _parse_policy_draft(self._http.get(_tenant_path(source_id, "tenant-policy/draft")))
+
+    def set_tenant_policy_draft(
+        self,
+        source_id: str,
+        policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy,
+        *,
+        contract_disposition: str | None = None,
+        contract: AkumaReportingContract | None = None,
+        expected_draft_id: str | None = None,
+        expected_draft_version: int | None = None,
+    ) -> AkumaTenantPolicyDraft:
+        """Store the source's draft, or replace it. The live policy does not change.
+
+        A policy that breaks the rules is stored, and the `problems` of the draft say
+        why it cannot be activated. `contract_disposition` says what the activation does
+        with the reporting contract: "keep" (the default), "replace" (with `contract`)
+        or "remove". `expected_draft_id` and `expected_draft_version` are those of the
+        draft that was read, and version 0 means that there was none. Without them the
+        draft replaces whatever is stored.
+        """
+        path = _tenant_path(source_id, "tenant-policy/draft")
+        payload: dict[str, Any] = {"policy": _tenant_policy_payload(policy, draft=True)}
+        if (
+            contract_disposition not in (None, "keep", "replace", "remove")
+            or (contract_disposition == "replace") != isinstance(contract, dict)
+            or (contract_disposition != "replace" and contract is not None)
+            or (expected_draft_id is not None and not _tenant_text(expected_draft_id))
+        ):
+            raise KaizenError("invalid tenant policy draft", code="INVALID_REQUEST")
+        if contract_disposition is not None:
+            payload["reportingContract"] = {"disposition": contract_disposition}
+            if contract is not None:
+                payload["reportingContract"]["contract"] = contract
+        if expected_draft_id is not None:
+            payload["expectedDraftId"] = expected_draft_id
+        if expected_draft_version is not None:
+            payload["expectedDraftVersion"] = _revision(expected_draft_version, 0)
+        return _parse_policy_draft(self._http.request("PUT", path, payload))
+
+    def delete_tenant_policy_draft(self, source_id: str) -> None:
+        """Discard the draft. A successful delete has no body."""
+        self._http.delete_no_content(_tenant_path(source_id, "tenant-policy/draft"))
+
+    def activate_tenant_policy_draft(
+        self,
+        source_id: str,
+        *,
+        draft_id: str,
+        draft_digest: str,
+        expected_policy_revision: int,
+        expected_contract_revision: int,
+        reviewed: AkumaPolicyReview | None = None,
+    ) -> AkumaActivatedTenantPolicy:
+        """Make the draft the live policy, and discard the draft.
+
+        What the draft says about the reporting contract happens with it. Every earlier
+        tenant token becomes invalid. The expected revisions are the live ones that were
+        read, and 0 means that there is none. When one of them or the draft is not the
+        current one, the error has status 409 and nothing changes: read them again.
+        """
+        path = _tenant_path(source_id, "tenant-policy/draft/activate")
+        write = _reviewed_write(expected_policy_revision, expected_contract_revision, reviewed)
+        if not _tenant_text(draft_id) or not _valid_hash(draft_digest):
+            raise KaizenError("invalid tenant policy activation request", code="INVALID_REQUEST")
+        result = self._http.post(path, {"draftId": draft_id, "draftDigest": draft_digest, **write})
+        try:
+            return AkumaActivatedTenantPolicy(
+                reporting_contract=_parse_contract_identity(result["reportingContract"]),
+                **_parse_written_policy(result),
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise _policy_response_error("activation") from error
+
+    def get_reporting_contract(self, source_id: str) -> AkumaSourceReportingContract:
+        """Read the source's reporting contract with an owner's key.
+
+        A source without one raises a KaizenError with status 404.
+        """
+        path = _tenant_path(source_id, "reporting-contract")
+        return _parse_reporting_contract(self._http.get(path))
+
+    def set_reporting_contract(
+        self,
+        source_id: str,
+        contract: AkumaReportingContract,
+        *,
+        expected_revision: int | None = None,
+    ) -> AkumaSourceReportingContract:
+        """Store a contract, which every later tenant answer of the source must satisfy.
+
+        `expected_revision` makes the write conditional, and 0 means that none is
+        stored. The problems of an invalid contract are in the error's `data`.
+        """
+        path = _tenant_path(source_id, "reporting-contract")
+        if not isinstance(contract, dict) or (
+            expected_revision is not None
+            and (type(expected_revision) is not int or expected_revision < 0)
+        ):
+            raise KaizenError("invalid reporting contract request", code="INVALID_REQUEST")
+        payload: dict[str, Any] = {"contract": contract}
+        if expected_revision is not None:
+            payload["expectedRevision"] = expected_revision
+        return _parse_reporting_contract(self._http.request("PUT", path, payload))
+
+    def delete_reporting_contract(self, source_id: str) -> None:
+        """Remove the contract. Later tenant answers are not checked against one."""
+        self._http.delete_no_content(_tenant_path(source_id, "reporting-contract"))
+
+    def validate_reporting_contract(
+        self, source_id: str, contract: AkumaReportingContract
+    ) -> AkumaReportingContractValidation:
+        """Check a contract against the source's schema and tenant policy, and store nothing."""
+        path = _tenant_path(source_id, "reporting-contract/validate")
+        if not isinstance(contract, dict):
+            raise KaizenError("invalid reporting contract request", code="INVALID_REQUEST")
+        result = self._http.post(path, {"contract": contract})
+        try:
+            if not isinstance(result, dict) or result.get("valid") is not True:
+                raise ValueError("invalid validation")
+            return AkumaReportingContractValidation(True, *_parse_contract_result(result))
+        except (KeyError, TypeError, ValueError) as error:
+            raise KaizenError(
+                "invalid reporting contract validation response", code="INVALID_RESPONSE"
+            ) from error
+
+    def replay_policy(
+        self, source_id: str, request: AkumaPolicyReplayRequest
+    ) -> AkumaPolicyReplayReport:
+        """Run checks against the source's stored policy, or another one that `target` names.
+
+        This needs an owner's key. Nothing is stored, and no SQL runs on any database.
+        A report that comes back says nothing by itself: read `summary.state`. The
+        problems of a refused request are in the error's `data`. A large run can take
+        up to 40 seconds, longer than the default timeout of the client.
+        """
+        path = _tenant_path(source_id, "policy-replay")
+        body = request_body(request, _tenant_policy_payload)
+        return parse_report(self._http.post(path, body.payload), body)
+
+    def evaluate_policy_replay(self, bundle: AkumaPolicyReplayBundle) -> AkumaPolicyReplayReport:
+        """Run checks against a schema, a policy and a contract that the request brings.
+
+        The bundle is sent to Kaizen for the run and is not stored. See replay_policy.
+        """
+        body = bundle_body(bundle, _tenant_policy_payload)
+        return parse_report(
+            self._http.post("/v1/akuma/policy-replay/evaluate", body.payload), body
+        )
+
+    def get_policy_replay_engine(self) -> AkumaPolicyReplayEngine:
+        """Read which engine runs the checks on the server."""
+        return parse_engine(self._http.get("/v1/akuma/policy-replay/engine"))
+
+    def list_policy_test_cases(self, source_id: str) -> list[AkumaSavedPolicyTestCase]:
+        """List every check that is saved for the source, in the order of their keys."""
+        return parse_saved_cases(self._http.get(_tenant_path(source_id, "policy-test-cases")))
+
+    def save_policy_test_case(
+        self, source_id: str, test_case: AkumaSavedPolicyTestCaseInput
+    ) -> AkumaSavedPolicyTestCase:
+        """Keep a check with the source. A `case_key` that is saved already is replaced.
+
+        Whether its SQL can be verified is not asked, so you can save one that must be
+        refused.
+        """
+        path = _tenant_path(source_id, "policy-test-cases")
+        return parse_saved_case(self._http.post(path, saved_case_body(test_case, named=True)))
+
+    def get_policy_test_case(self, source_id: str, case_id: str) -> AkumaSavedPolicyTestCase:
+        """Read one saved check by its `id`."""
+        return parse_saved_case(self._http.get(_test_case_path(source_id, case_id)))
+
+    def update_policy_test_case(
+        self, source_id: str, case_id: str, test_case: AkumaSavedPolicyTestCaseInput
+    ) -> AkumaSavedPolicyTestCase:
+        """Replace all of a saved check but its `case_key`."""
+        path = _test_case_path(source_id, case_id)
+        body = saved_case_body(test_case, named=False)
+        return parse_saved_case(self._http.request("PUT", path, body))
+
+    def delete_policy_test_case(self, source_id: str, case_id: str) -> None:
+        self._http.delete_no_content(_test_case_path(source_id, case_id))
+
+    def delete_all_policy_test_cases(self, source_id: str) -> None:
+        """Delete every saved check of the source."""
+        self._http.delete_no_content(_tenant_path(source_id, "policy-test-cases?confirm=all"))
+
     def mint_tenant_token(
         self, source_id: str, request: AkumaTenantTokenRequest
     ) -> AkumaTenantTokenResponse:
-        """Mint a bearer token for one tenant's interactive queries."""
+        """Mint a bearer token for one tenant."""
         path = _tenant_path(source_id, "tenant-tokens")
         if not isinstance(request, AkumaTenantTokenRequest):
             raise KaizenError("tenant token request is required", code="INVALID_REQUEST")
         value, schema, ttl = request.tenant_value, request.tenant_schema, request.ttl_seconds
+        timezone, export = request.timezone, request.export_max_rows
         if (
             (value is None) == (schema is None)
             or not _tenant_text(value if value is not None else schema)
             or (ttl is not None and (type(ttl) is not int or not 60 <= ttl <= 86400))
+            or (timezone is not None and not _valid_timezone(timezone))
+            or type(request.allow_sql_verify) is not bool
+            or (export is not None
+                and (type(export) is not int or not _DEFAULT_ROW_CAP < export <= 100000))
         ):
             raise KaizenError("invalid tenant token request", code="INVALID_REQUEST")
         result = self._http.post(path, request.to_dict())
@@ -886,12 +1632,18 @@ class AkumaClient:
             token = _cd_text(result, "token", required=True)
             if not token.startswith("kzt_v1."):
                 raise ValueError("invalid tenant token prefix")
+            if _member(result, "timezone") != timezone:
+                raise ValueError("the token is for another time zone")
+            if result.get("exportMaxRows") != export:
+                raise ValueError("the token has another export ceiling")
             return AkumaTenantTokenResponse(
                 token=token,
                 expires_at=_cd_text(result, "expiresAt", required=True),
                 policy_revision=_cd_int(result, "policyRevision"),
                 mode=result["mode"],
                 source_id=_cd_text(result, "sourceId", required=True),
+                timezone=timezone,
+                export_max_rows=export,
             )
         except ValueError as error:
             raise KaizenError("invalid tenant token response", code="INVALID_RESPONSE") from error
@@ -1050,7 +1802,13 @@ class AkumaClient:
         version: str | None = None,
         name: str | None = None,
         source_id: str | None = None,
+        key_evidence: int | None = None,
     ) -> AkumaSchemaResponse:
+        """Upload a schema without connecting a database.
+
+        `key_evidence` is the version of the rules for `AkumaTable.unique_keys`,
+        `AkumaTable.facts` and `AkumaColumnFacts.unsigned`. Set it to 1 with any of them.
+        """
         payload: dict[str, Any] = {
             "dialect": dialect,
             "tables": [table.to_dict() for table in tables],
@@ -1061,6 +1819,8 @@ class AkumaClient:
             payload["name"] = name
         if source_id:
             payload["sourceId"] = source_id
+        if key_evidence is not None:
+            payload["keyEvidence"] = key_evidence
 
         result = self._http.post("/v1/akuma/schema", payload)
         return _parse_source_mutation(result)
@@ -1130,12 +1890,19 @@ def _parse_source(result: dict[str, Any]) -> AkumaSource:
 def _parse_source_mutation(result: dict[str, Any]) -> AkumaSourceMutationResponse:
     source_payload = result.get("source")
     source = _parse_source(source_payload) if isinstance(source_payload, dict) else None
+    try:
+        warnings = (
+            _parse_policy_warnings(result, "policyWarnings") if "policyWarnings" in result else None
+        )
+    except ValueError as error:
+        raise KaizenError("invalid schema response", code="INVALID_RESPONSE") from error
     return AkumaSourceMutationResponse(
         status=result.get("status", ""),
         source_id=result.get("sourceId"),
         tables=result.get("tables"),
         source=source,
         already_existed=result.get("alreadyExisted"),
+        policy_warnings=warnings,
     )
 
 
@@ -1284,21 +2051,77 @@ def _source_item(item: str) -> str:
     return quote(item, safe="")
 
 
-def _tenant_path(source_id: str, resource: str) -> str:
+def _path_segment(item: str, name: str) -> str:
+    """An id that can only be one segment of a path."""
     if (
-        not isinstance(source_id, str)
-        or source_id in ("", ".", "..")
-        or any(c.isspace() or c in "/?#" for c in source_id)
+        not isinstance(item, str)
+        or item in ("", ".", "..")
+        or any(c.isspace() or c in "/?#" for c in item)
     ):
-        raise KaizenError("invalid source_id", code="INVALID_REQUEST")
-    return f"/v1/akuma/sources/{quote(source_id, safe='')}/{resource}"
+        raise KaizenError(f"invalid {name}", code="INVALID_REQUEST")
+    return quote(item, safe="")
+
+
+def _tenant_path(source_id: str, resource: str) -> str:
+    return f"/v1/akuma/sources/{_path_segment(source_id, 'source_id')}/{resource}"
+
+
+def _test_case_path(source_id: str, case_id: str) -> str:
+    return _tenant_path(source_id, "policy-test-cases/" + _path_segment(case_id, "case_id"))
 
 
 def _tenant_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _valid_table_scopes(scopes: object) -> bool:
+    if not isinstance(scopes, dict) or len(scopes) > 100 or not all(map(_tenant_text, scopes)):
+        return False
+    for scope in scopes.values():
+        if not isinstance(scope, dict):
+            return False
+        # Exactly one of the two members, and a null one is there, too.
+        if "via" not in scope:
+            valid = _tenant_text(scope.get("tenantColumn"))
+        else:
+            keys, via = ("column", "parent", "parentKey"), scope["via"]
+            valid = (
+                "tenantColumn" not in scope
+                and isinstance(via, dict)
+                and all(_tenant_text(via.get(key)) for key in keys)
+            )
+        if not valid:
+            return False
+    return True
+
+
+def _tenant_policy_payload(
+    policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy, *, draft: bool = False
+) -> dict[str, Any]:
+    """The writable fields. `tableScopes` is left out for None and sent for {}.
+
+    A draft can break the rules of a policy.
+    """
+    if isinstance(policy, AkumaSourceTenantPolicy):
+        policy = policy.to_input()
+    if not isinstance(policy, AkumaTenantPolicyInput):
+        raise KaizenError("tenant policy is required", code="INVALID_REQUEST")
+    try:
+        payload = policy.to_dict()
+    except AttributeError:  # table_scopes holds something else than AkumaTableScope
+        payload = {}
+    if not (_valid_draft_policy(payload) if draft else _valid_tenant_policy(payload)):
+        raise KaizenError("invalid tenant policy", code="INVALID_REQUEST")
+    return payload
+
+
+def _valid_draft_policy(p: dict[str, Any]) -> bool:
+    return isinstance(p.get("mode"), str) and _valid_table_scopes(p.get("tableScopes", {}))
+
+
 def _valid_tenant_policy(p: dict[str, Any]) -> bool:
+    if not _valid_table_scopes(p.get("tableScopes", {})):
+        return False
     for key in ("allowedTables", "sharedReferenceTables", "sharedReferenceSchemas"):
         names = p.get(key, [])
         if not isinstance(names, list) or len(names) > 100 or not all(map(_tenant_text, names)):
@@ -1320,30 +2143,257 @@ def _valid_tenant_policy(p: dict[str, Any]) -> bool:
         and p.get("rlsSessionSetting") is None
         and not p.get("allowedTables")
         and not p.get("sharedReferenceTables")
+        and not p.get("tableScopes")
         and (p.get("tenantSchemaPrefix") is None or _tenant_text(p["tenantSchemaPrefix"]))
+    )
+
+
+def _parse_table_scope(scope: dict[str, Any]) -> AkumaTableScope:
+    via = scope.get("via")
+    return AkumaTableScope(
+        tenant_column=scope.get("tenantColumn"),
+        via=None if via is None else AkumaViaScope(via["column"], via["parent"], via["parentKey"]),
+    )
+
+
+def _parse_tenant_policy_fields(value: Any) -> dict[str, Any]:
+    """The writable fields of a policy that the API returned."""
+    if not isinstance(value, dict) or not _valid_tenant_policy(value):
+        raise ValueError("invalid policy")
+    return _policy_fields(value)
+
+
+def _parse_draft_policy(value: Any) -> AkumaTenantPolicyInput:
+    """A policy that can break the rules. Only `tableScopes` can be missing."""
+    if (
+        not isinstance(value, dict)
+        or not _valid_draft_policy(value)
+        or not _optional_texts(
+            value["tenantColumn"],
+            value["tenantValueType"],
+            value["rlsSessionSetting"],
+            value["tenantSchemaPrefix"],
+        )
+        or not all(
+            _texts(value[key])
+            for key in ("allowedTables", "sharedReferenceTables", "sharedReferenceSchemas")
+        )
+    ):
+        raise ValueError("invalid policy")
+    return AkumaTenantPolicyInput(**_policy_fields(value))
+
+
+def _policy_fields(value: dict[str, Any]) -> dict[str, Any]:
+    scopes = value.get("tableScopes")
+    return {
+        "mode": value["mode"],
+        "tenant_column": value["tenantColumn"],
+        "tenant_value_type": value["tenantValueType"],
+        "rls_session_setting": value["rlsSessionSetting"],
+        "allowed_tables": value["allowedTables"],
+        "shared_reference_tables": value["sharedReferenceTables"],
+        "tenant_schema_prefix": value["tenantSchemaPrefix"],
+        "shared_reference_schemas": value["sharedReferenceSchemas"],
+        "table_scopes": None
+        if scopes is None
+        else {table: _parse_table_scope(scope) for table, scope in scopes.items()},
+    }
+
+
+def _parse_policy_warnings(
+    payload: dict[str, Any], key: str = "warnings"
+) -> list[AkumaTenantPolicyWarning]:
+    return [
+        AkumaTenantPolicyWarning(
+            code=_cd_text(warning, "code", required=True),
+            table=_cd_optional_text(warning, "table"),
+            problem=_cd_optional_text(warning, "problem"),
+        )
+        for warning in _confirmed_entries(payload, key)
+    ]
+
+
+def _parse_table_resolution(entry: dict[str, Any]) -> AkumaTableResolution:
+    evidence = entry["evidence"]
+    if not isinstance(evidence, list) or not all(isinstance(item, str) for item in evidence):
+        raise ValueError("evidence must be an array of strings")
+    return AkumaTableResolution(
+        table=_cd_text(entry, "table", required=True),
+        kind=_cd_text(entry, "kind", required=True),
+        depth=_cd_int(entry, "depth", minimum=0),
+        evidence=evidence,
+        column=_cd_optional_text(entry, "column"),
+        parent=_cd_optional_text(entry, "parent"),
+        parent_key=_cd_optional_text(entry, "parentKey"),
     )
 
 
 def _parse_tenant_policy(value: Any) -> AkumaSourceTenantPolicy:
     try:
-        if not isinstance(value, dict) or not _valid_tenant_policy(value):
-            raise ValueError("invalid policy")
-        return AkumaSourceTenantPolicy(
-            source_id=_cd_text(value, "sourceId", required=True),
-            policy_revision=_cd_int(value, "policyRevision"),
-            created_at=_cd_text(value, "createdAt", required=True),
-            updated_at=_cd_text(value, "updatedAt", required=True),
-            mode=value["mode"],
-            tenant_column=value["tenantColumn"],
-            tenant_value_type=value["tenantValueType"],
-            rls_session_setting=value["rlsSessionSetting"],
-            allowed_tables=value["allowedTables"],
-            shared_reference_tables=value["sharedReferenceTables"],
-            tenant_schema_prefix=value["tenantSchemaPrefix"],
-            shared_reference_schemas=value["sharedReferenceSchemas"],
-        )
+        return AkumaSourceTenantPolicy(**_parse_stored_policy(value))
     except (KeyError, ValueError) as error:
         raise KaizenError("invalid tenant policy response", code="INVALID_RESPONSE") from error
+
+
+def _parse_stored_policy(value: Any) -> dict[str, Any]:
+    fields = _parse_tenant_policy_fields(value)
+    return {
+        "source_id": _cd_text(value, "sourceId", required=True),
+        "policy_revision": _cd_int(value, "policyRevision"),
+        "created_at": _cd_text(value, "createdAt", required=True),
+        "updated_at": _cd_text(value, "updatedAt", required=True),
+        "warnings": _parse_policy_warnings(value) if "warnings" in value else [],
+        **fields,
+    }
+
+
+def _policy_response_error(what: str) -> KaizenError:
+    return KaizenError(f"invalid tenant policy {what} response", code="INVALID_RESPONSE")
+
+
+def _revision(value: object, minimum: int = 1) -> int:
+    if type(value) is not int or value < minimum:
+        raise KaizenError(f"a revision must be an integer >= {minimum}", code="INVALID_REQUEST")
+    return value
+
+
+def _policy_version_path(source_id: str, revision: int, suffix: str = "") -> str:
+    return _tenant_path(source_id, "tenant-policy/versions/") + f"{_revision(revision)}{suffix}"
+
+
+def _reviewed_write(
+    policy_revision: int, contract_revision: int, reviewed: AkumaPolicyReview | None
+) -> dict[str, Any]:
+    """The members that a restore and an activation have in common."""
+    payload: dict[str, Any] = {
+        "expectedPolicyRevision": _revision(policy_revision, 0),
+        "expectedContractRevision": _revision(contract_revision, 0),
+    }
+    if reviewed is not None:
+        if (
+            not isinstance(reviewed, AkumaPolicyReview)
+            or not _valid_hash(reviewed.policy_digest)
+            or not _valid_hash(reviewed.schema_digest)
+            or (reviewed.contract_hash is not None and not _valid_hash(reviewed.contract_hash))
+        ):
+            raise KaizenError("invalid reviewed digests", code="INVALID_REQUEST")
+        payload["reviewed"] = reviewed.to_dict()
+    return payload
+
+
+def _parse_written_policy(value: dict[str, Any]) -> dict[str, Any]:
+    if value["tokensInvalidated"] is not True or "warnings" not in value:
+        raise ValueError("incomplete policy")
+    return {"tokens_invalidated": True, **_parse_stored_policy(value)}
+
+
+def _parse_contract_identity(value: Any) -> AkumaContractIdentity | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not _valid_hash(value["hash"]):
+        raise ValueError("invalid contract identity")
+    return AkumaContractIdentity(revision=_cd_int(value, "revision"), hash=value["hash"])
+
+
+def _nullable_revision(value: dict[str, Any], key: str) -> int | None:
+    """A member that must be there and can be null."""
+    return None if value[key] is None else _cd_int(value, key)
+
+
+def _parse_policy_version(value: Any) -> AkumaTenantPolicyVersion:
+    if not isinstance(value, dict):
+        raise ValueError("version must be an object")
+    contract = _cd_required_object(value, "reportingContract")
+    event, digest = _cd_text(value, "event", required=True), value["policyDigest"]
+    if (
+        type(value["live"]) is not bool
+        or (digest is not None if event == "deleted" else not _valid_hash(digest))
+        or (contract["hash"] is not None and not _valid_hash(contract["hash"]))
+    ):
+        raise ValueError("invalid version")
+    policy = None
+    if "policy" in value:
+        policy = AkumaTenantPolicyInput(**_parse_tenant_policy_fields(value["policy"]))
+    return AkumaTenantPolicyVersion(
+        policy_revision=_cd_int(value, "policyRevision"),
+        event=event,
+        provenance=_cd_text(value, "provenance", required=True),
+        recorded_at=_cd_text(value, "recordedAt", required=True),
+        restored_from_revision=_nullable_revision(value, "restoredFromRevision"),
+        policy_digest=digest,
+        reporting_contract=AkumaVersionReportingContract(
+            state=_cd_text(contract, "state", required=True),
+            revision=_nullable_revision(contract, "revision"),
+            hash=contract["hash"],
+        ),
+        live=value["live"],
+        policy=policy,
+    )
+
+
+def _parse_policy_change(entry: dict[str, Any]) -> AkumaPolicyChange:
+    path, op = entry["path"], entry["op"]
+    if (
+        not isinstance(path, str)
+        or op not in ("add", "remove", "replace")
+        or ("from" in entry) == (op == "add")
+        or ("to" in entry) == (op == "remove")
+    ):
+        raise ValueError("invalid change")
+    return AkumaPolicyChange(path=path, op=op, from_=entry.get("from"), to=entry.get("to"))
+
+
+def _parse_policy_draft(value: Any) -> AkumaTenantPolicyDraft:
+    try:
+        if not isinstance(value, dict) or type(value["valid"]) is not bool:
+            raise ValueError("invalid draft")
+        return AkumaTenantPolicyDraft(
+            draft_id=_cd_text(value, "draftId", required=True),
+            draft_version=_cd_int(value, "draftVersion"),
+            draft_digest=_digest(value["draftDigest"]),
+            base_policy_revision=_nullable_revision(value, "basePolicyRevision"),
+            base_contract_revision=_nullable_revision(value, "baseContractRevision"),
+            policy=_parse_draft_policy(value["policy"]),
+            reporting_contract=_parse_draft_contract(
+                _cd_required_object(value, "reportingContract")
+            ),
+            valid=value["valid"],
+            problems=[
+                AkumaPolicyProblem(
+                    path=_required_member(problem, "path"),
+                    code=_cd_text(problem, "code", required=True),
+                    detail=_member(problem, "detail"),
+                )
+                for problem in _confirmed_entries(value, "problems")
+            ],
+            warnings=_parse_policy_warnings(value),
+            updated_at=_cd_text(value, "updatedAt", required=True),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise _policy_response_error("draft") from error
+
+
+def _digest(value: Any) -> str:
+    if not _valid_hash(value):
+        raise ValueError("invalid digest")
+    return cast(str, value)
+
+
+def _required_member(value: dict[str, Any], key: str) -> str:
+    """A string that must be there and can be empty."""
+    if not isinstance(value[key], str):
+        raise ValueError(f"{key} must be a string")
+    return cast(str, value[key])
+
+
+def _parse_draft_contract(value: dict[str, Any]) -> AkumaDraftReportingContract:
+    disposition = value["disposition"]
+    if disposition == "replace":
+        digest, contract, warnings = _parse_contract_result(value)
+        return AkumaDraftReportingContract(disposition, warnings, contract, digest)
+    if disposition not in ("keep", "remove") or "contract" in value or "contractHash" in value:
+        raise ValueError("invalid contract of a draft")
+    return AkumaDraftReportingContract(disposition, _parse_contract_warnings(value))
 
 
 def _parse_unanswered_question(q: dict[str, Any]) -> AkumaUnansweredQuestion:
@@ -1367,14 +2417,14 @@ def _parse_unanswered_question(q: dict[str, Any]) -> AkumaUnansweredQuestion:
 
 
 _DBAPI_TIMEOUT = "SELECT pg_catalog.set_config('statement_timeout', %s, true)"
+_DBAPI_TIMEZONE = "SELECT pg_catalog.set_config('TimeZone', %s, true)"
 _DBAPI_RLS = "SELECT pg_catalog.set_config(%s, %s, true)"
 
+# Seconds for a server to answer a cleanup statement, such as ROLLBACK.
+_CLEANUP_TIMEOUT = 5.0
 
-def _not_idle(method: str) -> KaizenError:
-    return KaizenError(f"connection must be idle before {method}", code="INVALID_REQUEST")
 
-
-def _require_idle(conn: Any, method: str) -> None:
+def _require_idle(conn: Any) -> None:
     """Refuse an open transaction, which the runner would commit or roll back.
 
     psycopg2 and psycopg 3 report libpq's status, where 0 is idle. Other
@@ -1386,22 +2436,243 @@ def _require_idle(conn: Any, method: str) -> None:
     else:
         current = getattr(getattr(conn, "info", None), "transaction_status", None)
     if current is not None and int(current) != 0:
-        raise _not_idle(method)
+        raise not_idle()
 
 
-def _unique_columns(names: Iterable[str]) -> list[str]:
-    columns = list(names)
-    if len(columns) != len(set(columns)):
-        raise KaizenError("Query returned duplicate column names", code="INVALID_RESPONSE")
-    return columns
+class _RowBound(NamedTuple):
+    """A copy of a reply's row bound that nothing can change.
+
+    The caller still holds the reply while the query runs. Every check and every
+    count uses this copy, so a later change to the reply cannot lift the cap.
+    """
+
+    cap: int
+    sql_limit: int
+    source: str
+    probe: bool
+    probe_requested: bool
+    offset: int | None
+    rebound: bool
 
 
-def _dict_rows(cur: Any, rows: Any) -> list[dict[str, Any]]:
-    # Check the description, because a mapping row has already lost duplicates.
-    columns = _unique_columns(col[0] for col in cur.description)
-    return [
-        dict(row) if isinstance(row, Mapping) else dict(zip(columns, row)) for row in rows
-    ]
+def _driver(conn: Any) -> str:
+    return type(conn).__module__.partition(".")[0]
+
+
+def _require_timezone_driver(conn: Any, timezone: str | None) -> None:
+    """A reply with a time zone needs a driver whose connections the runner can close
+    for good, and whose statement cache it can pass by."""
+    if timezone is not None and _driver(conn) not in ("asyncpg", "psycopg", "psycopg2"):
+        raise KaizenError(
+            "a time zone reply requires an asyncpg, psycopg or psycopg2 connection",
+            code="INVALID_REQUEST",
+        )
+
+
+# Cleanup. Invariants:
+#  1. A connection stays open only after its cleanup was seen to succeed. The next
+#     user of any other one could be in this tenant's transaction.
+#  2. Cleanup takes a limited time, also when the server does not answer.
+#  3. The first error is the one raised, but a cancellation or an interrupt that
+#     comes during the cleanup is never lost.
+
+
+def _roll_back(conn: Any, error: BaseException, rollback: Callable[[], Any]) -> None:
+    try:
+        with _time_limit(conn):
+            rollback()
+    except BaseException as failed:
+        with suppress(Exception):
+            _close(conn)
+        if isinstance(error, Exception) and not isinstance(failed, Exception):
+            raise
+
+
+async def _roll_back_async(
+    conn: Any, error: BaseException, rollback: Callable[[], Awaitable[Any]]
+) -> None:
+    try:
+        await _in_time(conn, rollback())
+    except BaseException as failed:
+        await _close_async(conn)
+        if isinstance(error, Exception) and not isinstance(failed, Exception):
+            raise
+
+
+def _close(conn: Any) -> Any:
+    """Close for good. close() alone can return a pooled connection to its pool."""
+    for owner, name in (
+        (conn, "invalidate"),
+        (conn, "disconnect"),
+        (conn, "terminate"),  # asyncpg
+        (getattr(conn, "pgconn", None), "finish"),  # psycopg 3
+        (conn, "close"),
+    ):
+        method = getattr(owner, name, None)
+        if callable(method):
+            return method()
+    return None
+
+
+async def _close_async(conn: Any) -> None:
+    with suppress(Exception):
+        closing = _close(conn)
+        if inspect.isawaitable(closing):
+            await asyncio.wait({_own_task(closing)}, timeout=_CLEANUP_TIMEOUT)
+
+
+def _own_task(work: Awaitable[Any]) -> asyncio.Future[Any]:
+    """Run a step of the cleanup where a cancellation of the caller does not reach it."""
+    step = asyncio.ensure_future(work)
+    # asyncio logs an error that nobody reads.
+    step.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+    return step
+
+
+@contextmanager
+def _time_limit(conn: Any) -> Iterator[None]:
+    """Fail the driver call inside if it takes too long.
+
+    Python cannot interrupt the call, but it ends when its socket is shut down.
+    A PostgreSQL driver that hides its socket has only its own timeouts.
+    """
+    handle = _socket(conn)
+    if handle is None:
+        yield
+        return
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        with suppress(OSError):
+            handle.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(_CLEANUP_TIMEOUT, expire)
+    timer.daemon = True
+    with handle:
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+            timer.join()
+    if expired.is_set():
+        raise TimeoutError("cleanup timed out")
+
+
+async def _in_time(conn: Any, work: Awaitable[Any]) -> Any:
+    """Await a step of the cleanup for a limited time."""
+    step = _own_task(work)
+    try:
+        await asyncio.wait({step}, timeout=_CLEANUP_TIMEOUT)
+        if not step.done():
+            raise TimeoutError("cleanup timed out")
+        return step.result()
+    finally:
+        if not step.done():
+            handle = _socket(conn)
+            if handle is None:
+                step.cancel()
+            else:
+                with handle, suppress(OSError):
+                    handle.shutdown(socket.SHUT_RDWR)
+            # Until it ends, psycopg watches a descriptor whose number the next
+            # connection can get.
+            await asyncio.wait({step}, timeout=1)
+
+
+def _socket(conn: Any) -> socket.socket | None:
+    """A handle of our own on the connection's socket, where the driver has one:
+    psycopg, psycopg2 and mysqlclient show it, and PyMySQL and the pure Python
+    form of Connector/Python keep it in an attribute."""
+    owners: tuple[Any, ...] = (
+        conn,
+        getattr(conn, "_sock", None),
+        getattr(getattr(conn, "_socket", None), "sock", None),
+    )
+    for owner in owners:
+        with suppress(Exception):
+            return socket.fromfd(owner.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+    return None
+
+
+def _parameters(method: Any) -> Mapping[str, inspect.Parameter]:
+    try:
+        return inspect.signature(method).parameters
+    except (TypeError, ValueError):  # written in C
+        return {}
+
+
+def _unprepared(conn: Any, cur: Any) -> dict[str, bool]:
+    """What makes psycopg 3 send a query's text again.
+
+    Otherwise it runs a statement that it prepared for the same text before, and
+    PostgreSQL reads some literals in the time zone in which it analyzed that. Other
+    drivers send the text each time.
+    """
+    parameters = _parameters(cur.execute)
+    # A tracing wrapper takes the driver's arguments as **kwargs.
+    passes_on = any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values())
+    if (
+        "prepare" in parameters
+        or _driver(conn) == "psycopg"
+        or (passes_on and hasattr(conn, "prepare_threshold"))
+    ):
+        return {"prepare": False}
+    return {}
+
+
+def _only_value(rows: list[dict[str, Any]]) -> Any:
+    values = [value for row in rows for value in row.values()]
+    return values[0] if len(values) == 1 else None
+
+
+def _fetch(cur: Any, bound: _RowBound | None) -> Any:
+    """Take up to one row past the statement's own limit, enough to see that the
+    database returned too many. Async cursors return an awaitable."""
+    return cur.fetchall() if bound is None else cur.fetchmany(bound.sql_limit + 1)
+
+
+def _allowed_rows(
+    bound: _RowBound | None, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if bound is not None and len(rows) > bound.sql_limit:
+        raise KaizenError(
+            "The database returned more rows than the verified SQL allows",
+            code="INVALID_RESPONSE",
+        )
+    return rows
+
+
+def _truncation(bound: _RowBound, fetched: int) -> AkumaTruncation:
+    """What a number of fetched rows, at most sql_limit, shows about the rest."""
+    if bound.probe and fetched > bound.cap:
+        return "exact"
+    if bound.probe or fetched < bound.sql_limit:
+        return "none"
+    return "possible" if bound.sql_limit == bound.cap else "limit_reached"
+
+
+def _bound_rows(
+    bound: _RowBound | None, fetched: list[dict[str, Any]]
+) -> AkumaVerifiedResult:
+    """Apply the cap to rows that _allowed_rows accepted. The cap is counted here
+    and never written into the SQL."""
+    rows = fetched if bound is None else fetched[: bound.cap]
+    truncation = "unknown" if bound is None else _truncation(bound, len(fetched))
+    return AkumaVerifiedResult(
+        rows=rows,
+        row_count=len(rows),
+        row_cap=None if bound is None else bound.cap,
+        truncation=truncation,
+        truncated=truncation in ("exact", "possible"),
+    )
+
+
+def _complete_rows(result: AkumaVerifiedResult) -> list[dict[str, Any]]:
+    if result.truncation == "exact" and result.row_cap is not None:
+        raise KaizenResultTruncatedError(result.row_cap)
+    return result.rows
 
 
 def _single_statement(text: str) -> str:
@@ -1416,9 +2687,23 @@ def _single_statement(text: str) -> str:
     return sql
 
 
-def _verified_sql(
-    reply: AkumaInteractiveQueryResponse, tenant_id: str, rls_setting: str | None, timeout_ms: int
-) -> str:
+class _VerifiedQuery(NamedTuple):
+    sql: str
+    mysql: bool
+    bound: _RowBound | None
+    timezone: str | None
+
+
+def _verified_query(
+    reply: AkumaInteractiveQueryResponse,
+    tenant_id: str,
+    rls_setting: str | None,
+    timeout_ms: int,
+    expected_hash: str | None,
+    expected_timezone: str | None,
+    stream: bool = False,
+) -> _VerifiedQuery:
+    """Check everything before any I/O and return all that a runner may use after it."""
     if (
         not isinstance(reply, AkumaInteractiveQueryResponse)
         or reply.status != "completed"
@@ -1431,7 +2716,50 @@ def _verified_sql(
         or not (reply.tenant_scope.scoped_tables or reply.tenant_scope.shared_reference_tables)
     ):
         raise KaizenError("Expected completed, tenant-verified SQL", code="INVALID_REQUEST")
+    if not _valid_reporting(reply):
+        raise KaizenError(
+            "Expected a valid reporting receipt and column metadata", code="INVALID_REQUEST"
+        )
+    if expected_hash is not None and (
+        reply.reporting is None or reply.reporting.contract_hash != expected_hash
+    ):
+        raise KaizenError(
+            "The reply was not checked against the expected reporting contract",
+            code="REPORTING_CONTRACT_MISMATCH",
+        )
+    if expected_timezone is not None and (
+        reply.reporting is None or reply.reporting.timezone != expected_timezone
+    ):
+        raise KaizenError(
+            "The reply does not have the expected time zone", code="TIMEZONE_MISMATCH"
+        )
+    declared, bound = reply.row_bound, None
+    if isinstance(declared, AkumaRowBound):
+        bound = _RowBound(
+            declared.cap, declared.sql_limit, declared.source,
+            declared.probe, declared.probe_requested, declared.offset, declared.rebound,
+        )
+    if (bound is None) != (declared is None) or not _valid_row_bound(bound, reply.tenant_scope):
+        raise KaizenError(
+            "Expected a row_bound that matches the reply's checker", code="INVALID_REQUEST"
+        )
+    if bound is not None and bound.cap > _DEFAULT_ROW_CAP and not stream:
+        raise KaizenError(
+            f"This runner reads at most {_DEFAULT_ROW_CAP} rows and the reply's cap is"
+            f" {bound.cap}. Use execute_verified_stream_async or execute_verified_stream.",
+            code="INVALID_REQUEST",
+        )
     sql = _single_statement(reply.result.sql)
+    # The row bound describes these exact characters, so nothing may be trimmed.
+    if bound is not None and sql != reply.result.sql:
+        raise KaizenError("Expected the reply's SQL unchanged", code="INVALID_REQUEST")
+    if reply.scope_summary is not None and not valid_scope_summary(reply.scope_summary):
+        raise KaizenError("Expected the reply's scope_summary unchanged", code="INVALID_REQUEST")
+    mysql = _TENANT_SCOPE_CHECKERS[reply.tenant_scope.checker].mysql
+    if reply.receipt is not None and not valid_receipt(
+        reply.receipt, sql, reply.tenant_scope.checker, mysql, bound, reply.reporting
+    ):
+        raise KaizenError("Expected a receipt that matches the reply", code="INVALID_REQUEST")
     if not _tenant_text(tenant_id) or "\0" in tenant_id:
         raise KaizenError("Invalid tenant_id", code="INVALID_REQUEST")
     if type(timeout_ms) is not int or not 1 <= timeout_ms <= 300000:
@@ -1445,7 +2773,7 @@ def _verified_sql(
         raise KaizenError(
             "rls_setting is required for a reply verified with RLS", code="INVALID_REQUEST"
         )
-    if _is_mysql(reply):
+    if mysql:
         if rls_setting:
             raise KaizenError("rls_setting is PostgreSQL only", code="INVALID_REQUEST")
         # Outside string literals and quoted names, verified MySQL SQL has no
@@ -1457,14 +2785,57 @@ def _verified_sql(
                 " never has",
                 code="INVALID_REQUEST",
             )
-    return sql
+    timezone = reply.reporting.timezone if reply.reporting else None
+    return _VerifiedQuery(sql, mysql, bound, timezone)
 
 
-def _is_mysql(reply: AkumaInteractiveQueryResponse) -> bool:
-    return reply.tenant_scope is not None and reply.tenant_scope.checker == "sql_parser_mysql"
+class _StreamQuery(NamedTuple):
+    sql: str
+    mysql: bool
+    bound: _RowBound
+    timezone: str | None
+
+
+def _stream_query(
+    reply: AkumaInteractiveQueryResponse,
+    tenant_id: str,
+    rls_setting: str | None,
+    timeout_ms: int,
+    expected_hash: str | None,
+    expected_timezone: str | None,
+    on_rows: Any,
+) -> _StreamQuery:
+    if not callable(on_rows):
+        raise KaizenError("on_rows is required", code="INVALID_REQUEST")
+    sql, mysql, bound, timezone = _verified_query(
+        reply, tenant_id, rls_setting, timeout_ms, expected_hash, expected_timezone, stream=True
+    )
+    if bound is None:
+        raise KaizenError("This runner needs a reply with a row_bound", code="INVALID_REQUEST")
+    return _StreamQuery(sql, mysql, bound, timezone)
+
+
+def _require_batch_rows(batch_rows: Any) -> None:
+    if type(batch_rows) is not int or not 100 <= batch_rows <= 5000:
+        raise KaizenError("Invalid batch_rows", code="INVALID_REQUEST")
+
+
+def _stream_result(run: StreamRun, bound: _RowBound) -> AkumaStreamResult:
+    truncation = _truncation(bound, run.fetched)
+    return AkumaStreamResult(
+        row_count=run.passed,
+        row_cap=bound.cap,
+        truncation=truncation,
+        truncated=truncation in ("exact", "possible"),
+    )
 
 
 _MySQLResult = tuple[list[str], list[dict[str, Any]]]
+
+
+class _Cleanup(str):
+    """A statement for which the runner waits a limited time."""
+
 
 # These modes read valid SQL differently from the checker. ANSI_QUOTES and
 # NO_BACKSLASH_ESCAPES are harmless: checked SQL has neither character.
@@ -1473,7 +2844,7 @@ _MYSQL_MULTI_STATEMENTS = 1 << 16
 
 
 def _mysql_steps(
-    sql: str, timeout_ms: int
+    sql: str, timeout_ms: int, bound: _RowBound | None
 ) -> Generator[str | None, _MySQLResult, list[dict[str, Any]]]:
     """Yield each statement for the caller to run, or None to close the connection.
 
@@ -1484,19 +2855,21 @@ def _mysql_steps(
         could commit or roll back the caller's work.
      2. The SQL runs unchanged between START TRANSACTION READ ONLY and ROLLBACK.
      3. The connection leaves with its own timeout restored, or closed.
+     4. No row is returned when there are more than the SQL's own limit.
     """
     try:
-        return (yield from _mysql_sequence(sql, timeout_ms))
+        return (yield from _mysql_sequence(sql, timeout_ms, bound))
     except (Exception, GeneratorExit):
         raise
     except BaseException:
-        # An interrupt or a cancelled task can leave a half-read reply behind.
+        # An interrupt or a cancelled task can leave a half-read reply behind, which
+        # a ROLLBACK would take for its own. So none is sent.
         yield None
         raise
 
 
 def _mysql_sequence(
-    sql: str, timeout_ms: int
+    sql: str, timeout_ms: int, bound: _RowBound | None
 ) -> Generator[str | None, _MySQLResult, list[dict[str, Any]]]:
     # Alone, because PostgreSQL also answers it.
     version = _mysql_text((yield "SELECT VERSION()"), 1)[0]
@@ -1535,12 +2908,12 @@ def _mysql_sequence(
     if 0 < float(saved) < float(limit):
         limit = saved
 
-    restore = f"SET SESSION {name} = {saved}"
+    rollback, restore = _Cleanup("ROLLBACK"), _Cleanup(f"SET SESSION {name} = {saved}")
     try:
         yield "SET TRANSACTION READ ONLY"
     except Exception as exc:
         if 1568 in (getattr(exc, "errno", None), *exc.args[:1]):
-            raise _not_idle("running a verified reply") from exc
+            raise not_idle() from exc
         yield None
         raise
     try:
@@ -1549,15 +2922,16 @@ def _mysql_sequence(
         columns, rows = yield sql
         if not columns:
             raise KaizenError("Query returned no result set", code="INVALID_RESPONSE")
+        _allowed_rows(bound, rows)
     except Exception:
         try:
-            yield "ROLLBACK"
+            yield rollback
             yield restore
         except Exception:
             yield None
         raise
     try:
-        yield "ROLLBACK"
+        yield rollback
         yield restore
     except Exception:
         yield None
@@ -1586,18 +2960,8 @@ def _require_mysql(conn: Any) -> None:
         raise KaizenError("Expected a MySQL connection", code="INVALID_REQUEST")
 
 
-def _mysql_close(conn: Any) -> Any:
-    """Close for good. close() alone returns a pooled connection to its pool."""
-    for name in ("invalidate", "disconnect", "close"):
-        method = getattr(conn, name, None)
-        if callable(method):
-            return method()
-    return None
-
-
-def _run_mysql(conn: Any, sql: str, timeout_ms: int) -> list[dict[str, Any]]:
-    _require_mysql(conn)
-    # aiomysql always sets this flag, so the async runner cannot refuse it. Both
+def _refuse_multiple_statements(conn: Any) -> None:
+    # aiomysql always sets this flag, so the async runners cannot refuse it. All
     # runners refuse every semicolon, so the SQL is one statement either way.
     client_flag = getattr(conn, "client_flag", 0)
     if isinstance(client_flag, int) and client_flag & _MYSQL_MULTI_STATEMENTS:
@@ -1606,56 +2970,79 @@ def _run_mysql(conn: Any, sql: str, timeout_ms: int) -> list[dict[str, Any]]:
             " With mysqlclient, connect with multi_statements=False",
             code="INVALID_REQUEST",
         )
-    steps = _mysql_steps(sql, timeout_ms)
+
+
+def _run_mysql(
+    conn: Any, sql: str, timeout_ms: int, bound: _RowBound | None
+) -> list[dict[str, Any]]:
+    _require_mysql(conn)
+    _refuse_multiple_statements(conn)
+    # Without it nothing ends a cleanup that the server does not answer. The C
+    # extension also takes a timeout only when it connects, and its cursor() sends a ping.
+    handle = _socket(conn)
+    if handle is None:
+        raise KaizenError(
+            "Refusing a MySQL connection that shows no open socket, because its cleanup could"
+            " wait without end. With MySQL Connector/Python, connect with use_pure=True",
+            code="INVALID_REQUEST",
+        )
+    handle.close()
+    steps = _mysql_steps(sql, timeout_ms, bound)
     cur = conn.cursor()
     try:
         statement = next(steps)
         while True:
             if statement is None:
                 with suppress(BaseException):
-                    _mysql_close(conn)
+                    _close(conn)
                 statement = steps.send(([], []))
                 continue
             try:
-                # No arguments, so the driver never interprets a % in the SQL.
-                cur.execute(statement)
-                result = _mysql_result(cur, cur.fetchall() if cur.description else [])
+                with _time_limit(conn) if isinstance(statement, _Cleanup) else nullcontext():
+                    # No arguments, so the driver never interprets a % in the SQL.
+                    cur.execute(statement)
+                    limit = bound if statement == sql else None
+                    result = _mysql_result(cur, _fetch(cur, limit) if cur.description else [])
             except BaseException as exc:
                 statement = steps.throw(exc)
             else:
                 statement = steps.send(result)
     except StopIteration as done:
-        rows: list[dict[str, Any]] = done.value
-        return rows
+        returned: list[dict[str, Any]] = done.value
+        return returned
     finally:
         with suppress(Exception):
             cur.close()
 
 
-async def _run_mysql_async(conn: Any, sql: str, timeout_ms: int) -> list[dict[str, Any]]:
+async def _run_mysql_async(
+    conn: Any, sql: str, timeout_ms: int, bound: _RowBound | None
+) -> list[dict[str, Any]]:
     _require_mysql(conn)
-    steps = _mysql_steps(sql, timeout_ms)
+    steps = _mysql_steps(sql, timeout_ms, bound)
     cur = await _awaited(conn.cursor())
     try:
         statement = next(steps)
         while True:
             if statement is None:
-                with suppress(BaseException):
-                    await _awaited(_mysql_close(conn))
+                await _close_async(conn)
                 statement = steps.send(([], []))
                 continue
             try:
-                await _awaited(cur.execute(statement))
-                result = _mysql_result(
-                    cur, await _awaited(cur.fetchall()) if cur.description else []
-                )
+                executing = _awaited(cur.execute(statement))
+                if isinstance(statement, _Cleanup):
+                    await _in_time(conn, executing)
+                else:
+                    await executing
+                rows = _fetch(cur, bound if statement == sql else None) if cur.description else []
+                result = _mysql_result(cur, await _awaited(rows))
             except BaseException as exc:
                 statement = steps.throw(exc)
             else:
                 statement = steps.send(result)
     except StopIteration as done:
-        rows: list[dict[str, Any]] = done.value
-        return rows
+        returned: list[dict[str, Any]] = done.value
+        return returned
     finally:
         with suppress(Exception):
             await _awaited(cur.close())
@@ -1664,20 +3051,53 @@ async def _run_mysql_async(conn: Any, sql: str, timeout_ms: int) -> list[dict[st
 def _mysql_result(cur: Any, rows: Any) -> _MySQLResult:
     if not cur.description:
         return [], []
-    return [col[0] for col in cur.description], _dict_rows(cur, rows)
+    return [col[0] for col in cur.description], dict_rows(cur, rows)
 
 
 async def _awaited(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+class _TenantScopeChecker(NamedTuple):
+    """What a tenantScope.checker says: the database, whether the API ran the SQL in a
+    transaction, whether the SQL needs the time zone of the reply, and whether its
+    limit asks for one row past the cap."""
+
+    mysql: bool = False
+    db_txn: bool = False
+    session_tz: bool = False
+    row_probe: bool = False
+
+
+# Every checker value, looked up whole and never split. This is the only place
+# that names one. A value that is not here is refused.
+_TENANT_SCOPE_CHECKERS = {
+    "sql_parser_pg": _TenantScopeChecker(),
+    "sql_parser_pg+db_txn": _TenantScopeChecker(db_txn=True),
+    "sql_parser_pg+session_tz": _TenantScopeChecker(session_tz=True),
+    "sql_parser_pg+db_txn+session_tz": _TenantScopeChecker(db_txn=True, session_tz=True),
+    "sql_parser_pg+row_probe": _TenantScopeChecker(row_probe=True),
+    "sql_parser_pg+db_txn+row_probe": _TenantScopeChecker(db_txn=True, row_probe=True),
+    "sql_parser_pg+session_tz+row_probe": _TenantScopeChecker(session_tz=True, row_probe=True),
+    "sql_parser_pg+db_txn+session_tz+row_probe": _TenantScopeChecker(
+        db_txn=True, session_tz=True, row_probe=True
+    ),
+    "sql_parser_mysql": _TenantScopeChecker(mysql=True),
+    "sql_parser_mysql+row_probe": _TenantScopeChecker(mysql=True, row_probe=True),
+}
+
+
 def _valid_scope(scope: AkumaTenantScopeReceipt) -> bool:
+    checker = (
+        _TENANT_SCOPE_CHECKERS.get(scope.checker) if isinstance(scope.checker, str) else None
+    )
     return (
-        scope.verified is True
+        checker is not None
+        and scope.verified is True
         and scope.mode in ("column_ast", "column_ast_and_rls", "schema_per_tenant")
-        and scope.checker in ("sql_parser_pg", "sql_parser_pg+db_txn", "sql_parser_mysql")
+        # db_txn alone does not mean that a setting was armed.
         and scope.rls_armed is (scope.mode == "column_ast_and_rls")
-        and (not scope.rls_armed or scope.checker == "sql_parser_pg+db_txn")
+        and (not scope.rls_armed or checker.db_txn)
         and type(scope.scoped_tables) is int and scope.scoped_tables >= 0
         and type(scope.shared_reference_tables) is int and scope.shared_reference_tables >= 0
     )
@@ -1698,6 +3118,275 @@ def _parse_tenant_scope(value: Any) -> AkumaTenantScopeReceipt:
     if not _valid_scope(scope):
         raise ValueError("invalid tenant scope")
     return scope
+
+
+# The largest cap a request gets without declaring the row probe, and the most
+# rows these runners hold in memory.
+_DEFAULT_ROW_CAP = 1000
+
+
+def _valid_row_bound(
+    bound: AkumaRowBound | _RowBound | None, scope: AkumaTenantScopeReceipt
+) -> bool:
+    """Whether the bound is one the server issues with this valid receipt. Only a
+    reply without a probe may omit it."""
+    row_probe = _TENANT_SCOPE_CHECKERS[scope.checker].row_probe
+    if bound is None:
+        return not row_probe
+    if (
+        # bool is an int, so compare types exactly.
+        type(bound.cap) is not int or bound.cap < 1
+        or type(bound.sql_limit) is not int or bound.sql_limit < 1
+        or bound.source not in ("injected", "query", "saved")
+        or bound.probe is not row_probe
+        or type(bound.probe_requested) is not bool
+        or (bound.offset is not None and (type(bound.offset) is not int or bound.offset < 0))
+        or type(bound.rebound) is not bool
+        or (bound.rebound and bound.source != "injected")
+        or (bound.cap > _DEFAULT_ROW_CAP and not bound.probe_requested)
+    ):
+        return False
+    if bound.probe:
+        return bound.probe_requested and bound.sql_limit == bound.cap + 1
+    return bound.sql_limit <= bound.cap
+
+
+def _parse_row_bound(
+    envelope: dict[str, Any], scope: AkumaTenantScopeReceipt | None
+) -> AkumaRowBound | None:
+    bound = None
+    if "rowBound" in envelope:
+        value = envelope["rowBound"]
+        if (
+            scope is None
+            or not isinstance(value, dict)
+            or not {"cap", "sqlLimit", "source", "probe", "probeRequested"} <= set(value)
+            or value.get("offset", 0) is None
+        ):
+            raise ValueError("invalid row bound")
+        bound = AkumaRowBound(
+            cap=value["cap"],
+            sql_limit=value["sqlLimit"],
+            source=value["source"],
+            probe=value["probe"],
+            probe_requested=value["probeRequested"],
+            offset=value.get("offset"),
+            rebound=value.get("rebound", False),
+        )
+    if scope is not None and not _valid_row_bound(bound, scope):
+        raise ValueError("invalid row bound")
+    return bound
+
+
+_CONTRACT_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_hash(value: object) -> bool:
+    return isinstance(value, str) and _CONTRACT_HASH.fullmatch(value) is not None
+
+
+_TIMEZONE = re.compile(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}")
+
+
+def _valid_timezone(value: object) -> bool:
+    """The server's limit is 64 characters too."""
+    return isinstance(value, str) and len(value) <= 64 and _TIMEZONE.fullmatch(value) is not None
+
+
+def _count(value: object, minimum: int = 0) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def _texts(values: object) -> bool:
+    return isinstance(values, list) and all(isinstance(value, str) for value in values)
+
+
+def _valid_reporting(reply: AkumaInteractiveQueryResponse) -> bool:
+    """Check a reply's reporting receipt and column metadata, if any.
+
+    Runs on a parsed reply and again before execute_verified, whose caller can
+    build or change one.
+    """
+    reporting, entries = reply.reporting, reply.column_metadata
+    scope = reply.tenant_scope
+    checker = _TENANT_SCOPE_CHECKERS[scope.checker] if scope and _valid_scope(scope) else None
+    if reporting is None:
+        return entries is None and not (checker and checker.session_tz)
+    if (
+        not isinstance(reporting, AkumaReportingReceipt)
+        or reply.status != "completed"
+        or reply.code not in (None, "")
+        or checker is None
+    ):
+        return False
+    rules = reporting.rules
+    if (
+        reporting.verified is not True
+        or reporting.checker != ("reporting_ast_mysql" if checker.mysql else "reporting_ast_pg")
+        or not isinstance(rules, AkumaReportingRules)
+        or not all(map(_count, (rules.required_filters, rules.enum_columns, rules.unit_columns)))
+        or not _texts(rules.measures)
+    ):
+        return False
+    # A receipt names a contract, a time zone or both.
+    if not (_valid_timezone(reporting.timezone) if checker.session_tz
+            else reporting.timezone is None):
+        return False
+    if reporting.contract_revision is None and reporting.contract_hash is None:
+        return checker.session_tz and entries is None
+    if not _count(reporting.contract_revision, 1) or not _valid_hash(reporting.contract_hash):
+        return False
+    if entries is None:
+        return True
+    if not isinstance(entries, list) or not all(map(_valid_column_metadata, entries)):
+        return False
+    if len({entry.index for entry in entries}) != len(entries):
+        return False
+    # The currency is read from exactly one other column.
+    return all(
+        entry.unit is None
+        or entry.unit.currency_output is None
+        or sum(o is not entry and o.name == entry.unit.currency_output for o in entries) == 1
+        for entry in entries
+    )
+
+
+def _valid_column_metadata(entry: object) -> bool:
+    if (
+        not isinstance(entry, AkumaColumnMetadata)
+        or not _count(entry.index)
+        or not isinstance(entry.name, str)
+        or not _optional_texts(entry.table, entry.column, entry.aggregate, entry.measure)
+    ):
+        return False
+    codes, unit = entry.enum, entry.unit
+    if codes is not None and (
+        not isinstance(codes, AkumaColumnEnum)
+        or codes.type not in ("integer", "string")
+        or not isinstance(codes.values, dict)
+        or not _texts([*codes.values, *codes.values.values()])
+    ):
+        return False
+    return unit is None or (
+        isinstance(unit, AkumaColumnUnit)
+        and unit.unit == "minor"
+        and _count(unit.scale)
+        and unit.scale <= 6
+        and _optional_texts(unit.currency_column, unit.currency, unit.currency_output)
+    )
+
+
+def _optional_texts(*values: object) -> bool:
+    return all(value is None or isinstance(value, str) for value in values)
+
+
+def _member(value: dict[str, Any], key: str) -> Any:
+    """An optional member: None when absent, and never null."""
+    if key in value and value[key] is None:
+        raise ValueError(f"{key} must not be null")
+    return value.get(key)
+
+
+def _parse_reporting(payload: dict[str, Any], reply: AkumaInteractiveQueryResponse) -> None:
+    """Set reporting and column_metadata, ignoring members that this SDK does not know."""
+    receipt, entries = _member(payload, "reporting"), _member(payload, "columnMetadata")
+    if receipt is not None:
+        rules = receipt["rules"]
+        reply.reporting = AkumaReportingReceipt(
+            verified=receipt["verified"],
+            checker=receipt["checker"],
+            contract_revision=_member(receipt, "contractRevision"),
+            contract_hash=_member(receipt, "contractHash"),
+            rules=AkumaReportingRules(
+                required_filters=rules["requiredFilters"],
+                enum_columns=rules["enumColumns"],
+                unit_columns=rules["unitColumns"],
+                measures=rules["measures"],
+            ),
+            timezone=_member(receipt, "timezone"),
+        )
+    if entries is not None:
+        if not isinstance(entries, list):
+            raise ValueError("columnMetadata must be an array")
+        reply.column_metadata = [_parse_column_metadata(entry) for entry in entries]
+    if not _valid_reporting(reply):
+        raise ValueError("invalid reporting")
+
+
+def _parse_column_metadata(entry: Any) -> AkumaColumnMetadata:
+    if not isinstance(entry, dict):
+        raise ValueError("columnMetadata entries must be objects")
+    codes, unit = _member(entry, "enum"), _member(entry, "unit")
+    return AkumaColumnMetadata(
+        index=entry["index"],
+        name=entry["name"],
+        table=_member(entry, "table"),
+        column=_member(entry, "column"),
+        enum=None if codes is None else AkumaColumnEnum(codes["type"], codes["values"]),
+        aggregate=_member(entry, "aggregate"),
+        measure=_member(entry, "measure"),
+        unit=None
+        if unit is None
+        else AkumaColumnUnit(
+            unit=unit["unit"],
+            scale=unit["scale"],
+            currency_column=_member(unit, "currencyColumn"),
+            currency=_member(unit, "currency"),
+            currency_output=_member(unit, "currencyOutput"),
+        ),
+    )
+
+
+def _parse_contract_result(
+    value: dict[str, Any],
+) -> tuple[str, AkumaReportingContract, list[AkumaReportingContractProblem]]:
+    """What a stored contract and a validated one have in common."""
+    digest, contract = value["contractHash"], value["contract"]
+    if (
+        not _valid_hash(digest)
+        or not isinstance(contract, dict)
+        or not _count(contract["version"], 1)
+        or contract["version"] != 1
+        or not isinstance(contract["tables"], dict)
+    ):
+        raise ValueError("invalid contract")
+    return digest, cast(AkumaReportingContract, contract), _parse_contract_warnings(value)
+
+
+def _parse_contract_warnings(value: dict[str, Any]) -> list[AkumaReportingContractProblem]:
+    return [
+        AkumaReportingContractProblem(
+            path=_cd_text(warning, "path"), code=_cd_text(warning, "code", required=True)
+        )
+        for warning in _confirmed_entries(value, "warnings")
+    ]
+
+
+def _parse_reporting_contract(value: Any) -> AkumaSourceReportingContract:
+    try:
+        if (
+            not isinstance(value, dict)
+            or value.get("dialect") not in ("postgres", "mysql")
+            or type(value.get("formatVersion")) is not int
+            or value["formatVersion"] != 1
+            or not isinstance(value.get("unchanged", False), bool)
+        ):
+            raise ValueError("invalid reporting contract")
+        digest, contract, warnings = _parse_contract_result(value)
+        return AkumaSourceReportingContract(
+            source_id=_cd_text(value, "sourceId", required=True),
+            dialect=value["dialect"],
+            format_version=1,
+            contract_revision=_cd_int(value, "contractRevision"),
+            contract_hash=digest,
+            contract=contract,
+            warnings=warnings,
+            created_at=_cd_text(value, "createdAt", required=True),
+            updated_at=_cd_text(value, "updatedAt", required=True),
+            unchanged=value.get("unchanged"),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise KaizenError("invalid reporting contract response", code="INVALID_RESPONSE") from error
 
 
 def _confirmed_decodes_path(source_id: str, suffix: str) -> str:
@@ -2138,9 +3827,245 @@ class AsyncAkumaClient:
         tenant_id: str,
         rls_setting: str | None = None,
         timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
     ) -> list[dict[str, Any]]:
         return await self._client.execute_verified_async(
-            reply, conn, tenant_id=tenant_id, rls_setting=rls_setting, timeout_ms=timeout_ms
+            reply,
+            conn,
+            tenant_id=tenant_id,
+            rls_setting=rls_setting,
+            timeout_ms=timeout_ms,
+            expected_reporting_contract_hash=expected_reporting_contract_hash,
+            expected_timezone=expected_timezone,
+        )
+
+    async def get_tenant_policy(self, source_id: str) -> AkumaSourceTenantPolicy:
+        return await asyncio.to_thread(self._client.get_tenant_policy, source_id)
+
+    async def upsert_tenant_policy(
+        self,
+        source_id: str,
+        policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy,
+        *,
+        expected_revision: int | None = None,
+    ) -> AkumaSourceTenantPolicy:
+        return await asyncio.to_thread(
+            self._client.upsert_tenant_policy,
+            source_id,
+            policy,
+            expected_revision=expected_revision,
+        )
+
+    async def validate_tenant_policy(
+        self, source_id: str, policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy
+    ) -> AkumaTenantPolicyValidation:
+        return await asyncio.to_thread(self._client.validate_tenant_policy, source_id, policy)
+
+    async def delete_tenant_policy(self, source_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_tenant_policy, source_id)
+
+    async def list_tenant_policy_versions(
+        self, source_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> AkumaTenantPolicyVersionList:
+        return await asyncio.to_thread(
+            self._client.list_tenant_policy_versions, source_id, limit=limit, before=before
+        )
+
+    async def get_tenant_policy_version(
+        self, source_id: str, revision: int
+    ) -> AkumaTenantPolicyVersion:
+        return await asyncio.to_thread(self._client.get_tenant_policy_version, source_id, revision)
+
+    async def diff_tenant_policy_versions(
+        self, source_id: str, from_: int | str, to: int | str
+    ) -> AkumaPolicyDiff:
+        return await asyncio.to_thread(
+            self._client.diff_tenant_policy_versions, source_id, from_, to
+        )
+
+    async def restore_tenant_policy_version(
+        self,
+        source_id: str,
+        revision: int,
+        *,
+        expected_policy_revision: int,
+        expected_contract_revision: int,
+        clear_table_scopes: bool = False,
+        reviewed: AkumaPolicyReview | None = None,
+    ) -> AkumaRestoredTenantPolicy:
+        return await asyncio.to_thread(
+            self._client.restore_tenant_policy_version,
+            source_id,
+            revision,
+            expected_policy_revision=expected_policy_revision,
+            expected_contract_revision=expected_contract_revision,
+            clear_table_scopes=clear_table_scopes,
+            reviewed=reviewed,
+        )
+
+    async def get_tenant_policy_draft(self, source_id: str) -> AkumaTenantPolicyDraft:
+        return await asyncio.to_thread(self._client.get_tenant_policy_draft, source_id)
+
+    async def set_tenant_policy_draft(
+        self,
+        source_id: str,
+        policy: AkumaTenantPolicyInput | AkumaSourceTenantPolicy,
+        *,
+        contract_disposition: str | None = None,
+        contract: AkumaReportingContract | None = None,
+        expected_draft_id: str | None = None,
+        expected_draft_version: int | None = None,
+    ) -> AkumaTenantPolicyDraft:
+        return await asyncio.to_thread(
+            self._client.set_tenant_policy_draft,
+            source_id,
+            policy,
+            contract_disposition=contract_disposition,
+            contract=contract,
+            expected_draft_id=expected_draft_id,
+            expected_draft_version=expected_draft_version,
+        )
+
+    async def delete_tenant_policy_draft(self, source_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_tenant_policy_draft, source_id)
+
+    async def activate_tenant_policy_draft(
+        self,
+        source_id: str,
+        *,
+        draft_id: str,
+        draft_digest: str,
+        expected_policy_revision: int,
+        expected_contract_revision: int,
+        reviewed: AkumaPolicyReview | None = None,
+    ) -> AkumaActivatedTenantPolicy:
+        return await asyncio.to_thread(
+            self._client.activate_tenant_policy_draft,
+            source_id,
+            draft_id=draft_id,
+            draft_digest=draft_digest,
+            expected_policy_revision=expected_policy_revision,
+            expected_contract_revision=expected_contract_revision,
+            reviewed=reviewed,
+        )
+
+    async def get_reporting_contract(self, source_id: str) -> AkumaSourceReportingContract:
+        return await asyncio.to_thread(self._client.get_reporting_contract, source_id)
+
+    async def set_reporting_contract(
+        self,
+        source_id: str,
+        contract: AkumaReportingContract,
+        *,
+        expected_revision: int | None = None,
+    ) -> AkumaSourceReportingContract:
+        return await asyncio.to_thread(
+            self._client.set_reporting_contract,
+            source_id,
+            contract,
+            expected_revision=expected_revision,
+        )
+
+    async def delete_reporting_contract(self, source_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_reporting_contract, source_id)
+
+    async def validate_reporting_contract(
+        self, source_id: str, contract: AkumaReportingContract
+    ) -> AkumaReportingContractValidation:
+        return await asyncio.to_thread(
+            self._client.validate_reporting_contract, source_id, contract
+        )
+
+    async def replay_policy(
+        self, source_id: str, request: AkumaPolicyReplayRequest
+    ) -> AkumaPolicyReplayReport:
+        return await asyncio.to_thread(self._client.replay_policy, source_id, request)
+
+    async def evaluate_policy_replay(
+        self, bundle: AkumaPolicyReplayBundle
+    ) -> AkumaPolicyReplayReport:
+        return await asyncio.to_thread(self._client.evaluate_policy_replay, bundle)
+
+    async def get_policy_replay_engine(self) -> AkumaPolicyReplayEngine:
+        return await asyncio.to_thread(self._client.get_policy_replay_engine)
+
+    async def list_policy_test_cases(self, source_id: str) -> list[AkumaSavedPolicyTestCase]:
+        return await asyncio.to_thread(self._client.list_policy_test_cases, source_id)
+
+    async def save_policy_test_case(
+        self, source_id: str, test_case: AkumaSavedPolicyTestCaseInput
+    ) -> AkumaSavedPolicyTestCase:
+        return await asyncio.to_thread(self._client.save_policy_test_case, source_id, test_case)
+
+    async def get_policy_test_case(
+        self, source_id: str, case_id: str
+    ) -> AkumaSavedPolicyTestCase:
+        return await asyncio.to_thread(self._client.get_policy_test_case, source_id, case_id)
+
+    async def update_policy_test_case(
+        self, source_id: str, case_id: str, test_case: AkumaSavedPolicyTestCaseInput
+    ) -> AkumaSavedPolicyTestCase:
+        return await asyncio.to_thread(
+            self._client.update_policy_test_case, source_id, case_id, test_case
+        )
+
+    async def delete_policy_test_case(self, source_id: str, case_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_policy_test_case, source_id, case_id)
+
+    async def delete_all_policy_test_cases(self, source_id: str) -> None:
+        return await asyncio.to_thread(self._client.delete_all_policy_test_cases, source_id)
+
+    async def execute_verified_result(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        rls_setting: str | None = None,
+        timeout_ms: int = 5000,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaVerifiedResult:
+        return await self._client.execute_verified_result_async(
+            reply, conn, tenant_id=tenant_id, rls_setting=rls_setting, timeout_ms=timeout_ms,
+            expected_reporting_contract_hash=expected_reporting_contract_hash,
+            expected_timezone=expected_timezone,
+        )
+
+    async def execute_verified_stream(
+        self,
+        reply: AkumaInteractiveQueryResponse,
+        conn: Any,
+        *,
+        tenant_id: str,
+        on_rows: Callable[[list[dict[str, Any]]], Any],
+        rls_setting: str | None = None,
+        timeout_ms: int = 30000,
+        batch_rows: int = 1000,
+        stream_cursor: Any = None,
+        expected_reporting_contract_hash: str | None = None,
+        expected_timezone: str | None = None,
+    ) -> AkumaStreamResult:
+        return await self._client.execute_verified_stream_async(
+            reply, conn, tenant_id=tenant_id, on_rows=on_rows, rls_setting=rls_setting,
+            timeout_ms=timeout_ms, batch_rows=batch_rows, stream_cursor=stream_cursor,
+            expected_reporting_contract_hash=expected_reporting_contract_hash,
+            expected_timezone=expected_timezone,
+        )
+
+    async def verify_tenant_sql(
+        self,
+        sql: str,
+        dialect: Literal["postgres", "mysql"],
+        *,
+        max_rows: int | None = None,
+        execution: AkumaQueryExecution | None = None,
+        rebound: AkumaRebound | None = None,
+    ) -> AkumaInteractiveQueryResponse:
+        return await asyncio.to_thread(
+            self._client.verify_tenant_sql,
+            sql, dialect, max_rows=max_rows, execution=execution, rebound=rebound,
         )
 
     async def list_curation(self, source_id: str) -> AkumaCurationResponse:
