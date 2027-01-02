@@ -1,0 +1,112 @@
+name: Publish Python SDK
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: publish-sdk-python-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a commit merged to main
+        run: |
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Match package and tag
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              project = tomllib.load(f)["project"]
+          if project["name"] != "kaizen-ai-sdk" or os.environ["GITHUB_REF_NAME"] != "v" + project["version"]:
+              raise SystemExit("Expected a kaizen-ai-sdk release tag matching pyproject.toml")
+          PY
+      - run: python -m pip install build==1.2.2.post1 twine==7.0.0
+      - run: python -m build
+      - run: twine check dist/*
+      - name: Verify wheel and sdist contents
+        run: |
+          python3 - <<'PY'
+          from email.parser import BytesParser
+          import os
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          base = f"kaizen_ai_sdk-{version}"
+          dist = Path("dist")
+          wheel = dist / f"{base}-py3-none-any.whl"
+          sdist = dist / f"{base}.tar.gz"
+          if set(dist.iterdir()) != {wheel, sdist}:
+              raise SystemExit(f"{dist}: expected exactly {wheel.name} and {sdist.name}")
+          modules = {p.as_posix() for p in Path("kaizen").rglob("*.py")
+                     if p.is_file() and "__pycache__" not in p.parts}
+          required = {"kaizen/__init__.py", "kaizen/client.py", "kaizen/http.py", "kaizen/py.typed"} | modules
+
+          def check_metadata(path, data):
+              headers = BytesParser().parsebytes(data, headersonly=True)
+              if headers.get_all("Name") != ["kaizen-ai-sdk"] or headers.get_all("Version") != [version]:
+                  raise SystemExit(f"{path}: expected metadata for kaizen-ai-sdk {version}")
+
+          with zipfile.ZipFile(wheel) as archive:
+              info = f"{base}.dist-info"
+              files = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+              for name in sorted(required | {f"{info}/licenses/LICENSE", f"{info}/METADATA"}):
+                  if files.count(name) != 1:
+                      raise SystemExit(f"{wheel}: expected one {name}")
+              check_metadata(wheel, archive.read(f"{info}/METADATA"))
+          with tarfile.open(sdist, "r:gz") as archive:
+              files = [entry.name for entry in archive if entry.isfile()]
+              for name in sorted(required | {"LICENSE", "PKG-INFO"}):
+                  if files.count(f"{base}/{name}") != 1:
+                      raise SystemExit(f"{sdist}: expected one {base}/{name}")
+              check_metadata(sdist, archive.extractfile(f"{base}/PKG-INFO").read())
+          PY
+      - name: Smoke-test the installed wheel
+        run: |
+          cd /tmp
+          python -m venv "$RUNNER_TEMP/wheel-smoke"
+          python_bin="$RUNNER_TEMP/wheel-smoke/bin/python"
+          "$python_bin" -I -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+          "$python_bin" -I - <<'PY'
+          from importlib.metadata import version
+          from kaizen import KaizenClient, __version__
+          if __version__ != version("kaizen-ai-sdk"):
+              raise SystemExit("Installed SDK version differs from wheel metadata")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-packages
+          path: dist/*
+          if-no-files-found: error
+      - run: python -m pip install '.[dev]'
+      - run: pytest
+
+  publish:
+    needs: build
+    if: github.repository == 'kaizen-ai-systems/sdk-python' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: python-packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
