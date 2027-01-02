@@ -202,13 +202,18 @@ def test_a_receipt_and_a_summary_need_a_proven_reply():
         refused("INVALID_RESPONSE", parse, envelope("plain", {"scopeSummary": value}))
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_verify_tenant_sql(asynchronous):
+def verifying(asynchronous):
     def verify(akuma, *args, **kwargs):
         if asynchronous:
             return asyncio.run(AsyncAkumaClient(akuma).verify_tenant_sql(*args, **kwargs))
         return akuma.verify_tenant_sql(*args, **kwargs)
 
+    return verify
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_verify_tenant_sql(asynchronous):
+    verify = verifying(asynchronous)
     receipt = receipt_of(payload_of("verified"))
     akuma, calls = client(
         {**envelope("verified"), "receipt": receipt, "scopeSummary": CONTRACT["summary"]}
@@ -240,8 +245,32 @@ def test_verify_tenant_sql(asynchronous):
     assert (reply.status, reply.code, reply.result) == ("abstained", "tenant_scope_unproven", None)
 
 
+class Changing(AkumaQueryExecution):
+    """Its owner changes one member, and the dict that to_dict returned. One member alone,
+    because two wrong terms would hide that one of them is not judged."""
+
+    changed = moment = None
+    wire = {"row_probe": "rowProbe", "session_timezone": "sessionTimezone"}
+
+    def to_dict(self):
+        self.kept = super().to_dict()
+        if self.moment == "serialized":
+            setattr(self, self.changed, not getattr(self, self.changed))
+        return self.kept
+
+    def is_sent(self):
+        if self.moment == "sent":
+            setattr(self, self.changed, not getattr(self, self.changed))
+            self.kept[self.wire[self.changed]] = getattr(self, self.changed)
+
+
 @named(CONTRACT["verifications"])
-def test_a_completed_verification_must_prove_the_request(case):
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("changed", "moment"), [
+    (None, None), ("row_probe", "serialized"), ("session_timezone", "serialized"),
+    ("row_probe", "sent"), ("session_timezone", "sent"),
+])
+def test_a_completed_verification_must_prove_the_request(case, asynchronous, changed, moment):
     body = envelope(case.get("base", "verified"),
                     {"scopeSummary": CONTRACT["summary"], **case.get("reply", {})})
     for name in case.get("remove", []):
@@ -258,17 +287,44 @@ def test_a_completed_verification_must_prove_the_request(case):
     if request.get("rebound"):
         options["rebound"] = AkumaRebound("kzr_v1.test.test")
     akuma, calls = client(body)
+    if changed:
+        execution = options["execution"] = Changing(
+            request.get("rowProbe", False), request.get("sessionTimezone", False)
+        )
+        execution.changed, execution.moment = changed, moment
+        post = akuma._http.post
+        akuma._http.post = lambda path, data: (execution.is_sent(), post(path, data))[1]
+    verify = verifying(asynchronous)
+    declared = {name: True for name in ("rowProbe", "sessionTimezone") if request.get(name)}
     if case["valid"]:
-        reply = akuma.verify_tenant_sql(CONTRACT["sql"], request["dialect"], **options)
+        reply = verify(akuma, CONTRACT["sql"], request["dialect"], **options)
         assert reply.result.sql == case.get("reply", {}).get("sql", CONTRACT["sql"])
         assert calls[0][1].get("rebound") == (
             {"receipt": "kzr_v1.test.test"} if request.get("rebound") else None
         )
         assert calls[0][1].get("maxRows") == request.get("maxRows")
+        assert calls[0][1].get("execution", {}) == declared
         return
-    error = refused("INVALID_RESPONSE", akuma.verify_tenant_sql,
+    error = refused("INVALID_RESPONSE", verify, akuma,
                     request.get("sql", CONTRACT["sql"]), request["dialect"], **options)
     assert str(error) == "completed verification does not match the request"
+    assert calls[0][1].get("execution", {}) == declared
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_verification_compares_the_text_that_was_sent(asynchronous):
+    class Folded(str):
+        """A text of a caller that compares without regard to case."""
+
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            return self.lower() == other.lower()
+
+    akuma, _ = client(envelope("verified", {"scopeSummary": CONTRACT["summary"]}))
+    sql = Folded(CONTRACT["sql"].swapcase())
+    refused("INVALID_RESPONSE", verifying(asynchronous), akuma, sql, "postgres")
+    assert verifying(asynchronous)(akuma, Folded(CONTRACT["sql"]), "postgres").status == "completed"
 
 
 def test_a_verification_passes_on_a_status_that_proves_nothing():
@@ -314,3 +370,28 @@ def test_an_export_ceiling_is_opt_in_and_must_come_back():
         akuma, _ = client({**issued, **answer})
         refused("INVALID_RESPONSE", akuma.mint_tenant_token, "s",
                 AkumaTenantTokenRequest("a", export_max_rows=wanted))
+
+
+def test_a_token_is_judged_by_the_request_that_was_sent():
+    class ChangingRequest(AkumaTenantTokenRequest):
+        """Its owner changes it after its checks, right before it is read for the request."""
+
+        def to_dict(self):
+            self.timezone, self.export_max_rows = "UTC", 3000
+            return super().to_dict()
+
+    sent = {"timezone": "UTC", "exportMaxRows": 3000}
+    for answer, valid in (
+        (sent, True), ({**sent, "timezone": "America/Chicago"}, False),
+        ({**sent, "exportMaxRows": 2000}, False), ({}, False),
+    ):
+        akuma, calls = client({"token": "kzt_v1.test.test", "expiresAt": "soon",
+                               "policyRevision": 1, "mode": "column_scope", "sourceId": "s",
+                               **answer})
+        request = ChangingRequest("a", timezone="America/Chicago", export_max_rows=2000)
+        if valid:
+            token = akuma.mint_tenant_token("s", request)
+            assert (token.timezone, token.export_max_rows) == ("UTC", 3000)
+        else:
+            refused("INVALID_RESPONSE", akuma.mint_tenant_token, "s", request)
+        assert calls[0][1] == {"tenantValue": "a", **sent}

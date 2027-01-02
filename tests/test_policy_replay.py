@@ -32,6 +32,7 @@ from kaizen import (
 from kaizen.http import HttpClient
 from kaizen.models import AkumaInteractiveQueryResponse
 from kaizen.services import follow_up_from
+from kaizen.services._akuma_replay import bundle_body, request_body
 from kaizen.services.akuma import AkumaClient, AsyncAkumaClient
 
 FIXTURE = json.loads(
@@ -481,6 +482,145 @@ def test_refuses_a_report_of_another_request():
     for reply in (None, [], "passed", {}):
         client = AkumaClient(_Http(reply))
         _refused("INVALID_RESPONSE", client.replay_policy, "s", _asking(first))
+
+
+# What a member that is None becomes when another thread sets it.
+SET = {
+    "baseline": "live", "reporting_contract": CONTRACT, "key_evidence": 1,
+    "pin": AkumaPolicyReplayPin(HASH), "draft_id": "d1", "draft_version": 4,
+    "policy_revision": 3, "clear_table_scopes": True,
+}
+
+
+class _Restless:
+    """Another thread changes the request all the time: each read finds another value."""
+
+    def __getattribute__(self, name):
+        value = super().__getattribute__(name)
+        if name == "detail":
+            self.detail = "full" if value == "redacted" else "redacted"
+        elif name in SET:
+            setattr(self, name, SET[name] if value is None else None)
+        return value
+
+
+def _restless(still):
+    """The same request, which does not stand still."""
+    return type("Restless", (_Restless, type(still)), {})(**vars(still))
+
+
+@pytest.mark.parametrize("detail", ["redacted", "full"])
+@pytest.mark.parametrize("baseline", [None, "live"])
+@pytest.mark.parametrize(("cases", "count"), [("saved", None), ([OWN], 1)], ids=["saved", "inline"])
+def test_a_report_is_judged_by_the_request_that_was_sent(cases, count, baseline, detail):
+    still = AkumaPolicyReplayRequest(cases, baseline=baseline, detail=detail)
+    body = request_body(_restless(still), lambda policy: {})
+    text = json.dumps(body.payload)
+    assert ": null" not in text  # the API refuses "baseline": null
+    sent = json.loads(text)
+    assert ("baseline" in sent, sent.get("baseline")) == (baseline is not None, baseline)
+    assert (body.cases, body.baseline, body.detail) == (count, "baseline" in sent, sent["detail"])
+    assert body == request_body(still, lambda policy: {})
+
+
+@pytest.mark.parametrize("detail", ["redacted", "full"])
+@pytest.mark.parametrize("names", [(), ("reporting_contract", "key_evidence", "pin")])
+def test_a_report_is_judged_by_the_bundle_that_was_sent(names, detail):
+    still = _bundle(detail=detail, **{name: SET[name] for name in names})
+    body = bundle_body(_restless(still), lambda policy: {})
+    assert ": null" not in json.dumps(body.payload)
+    assert (body.cases, body.baseline, body.detail) == (1, False, body.payload["detail"])
+    assert body == bundle_body(still, lambda policy: {})
+
+
+@pytest.mark.parametrize("target", [
+    AkumaPolicyReplayDraft("d1"), AkumaPolicyReplayDraft("d1", 4), AkumaPolicyReplayRevision(3),
+    AkumaPolicyReplayRestorePreview(3), AkumaPolicyReplayRestorePreview(3, True),
+])
+def test_a_target_is_sent_as_it_was_checked(target):
+    def body(target):
+        return request_body(AkumaPolicyReplayRequest("saved", target=target), lambda policy: {})
+
+    assert ": null" not in json.dumps(body(_restless(target)).payload)
+    assert body(_restless(target)) == body(target)
+
+
+class _Turncoat(str):
+    """Compares as its own text until it is sent, and from then on as equal to every text."""
+
+    sent = False
+
+    def __eq__(self, other):
+        return self.sent or str.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", ["saved", "inline", "bundle"])
+@pytest.mark.parametrize("answered", ["redacted", "full"])
+def test_a_detail_is_compared_as_the_text_that_was_sent(answered, kind, asynchronous):
+    reply, sent = copy.deepcopy(REPORTS["passed"]["report"]), []
+    reply["detail"], detail = answered, _Turncoat("redacted")
+
+    def answer(request):
+        sent.append(json.loads(request.content))
+        detail.sent = True
+        return httpx.Response(200, json=reply)
+
+    http = HttpClient("https://api.example.test", "test-key")
+    http._client = httpx.Client(transport=httpx.MockTransport(answer))
+    client = AkumaClient(http)
+    if kind == "bundle":
+        name, args = "evaluate_policy_replay", (_bundle(cases=[OWN] * 3, detail=detail),)
+    else:
+        cases = "saved" if kind == "saved" else [OWN] * 3
+        name, args = "replay_policy", ("s", AkumaPolicyReplayRequest(cases, detail=detail))
+
+    def call():
+        if asynchronous:
+            return asyncio.run(getattr(AsyncAkumaClient(client), name)(*args))
+        return getattr(client, name)(*args)
+
+    if answered == "redacted":
+        assert call().detail == "redacted"
+    else:
+        _refused("INVALID_RESPONSE", call)
+    assert [body["detail"] for body in sent] == ["redacted"]
+    assert detail == "full"  # as it says by now
+
+
+def test_a_change_after_the_check_reaches_no_body():
+    expect, detail = {"outcome": "verified"}, _Turncoat("redacted")
+    case = AkumaPolicyTestCaseInput("own", "SELECT 1", expect, tenant_value="org_test")
+    request = request_body(AkumaPolicyReplayRequest([case], detail=detail), lambda policy: {})
+    bundle = bundle_body(_bundle(cases=[case], detail=detail), lambda policy: {})
+    expect["outcome"] = "rejected"
+    for body, cases in (
+        (request, request.payload["cases"]["items"]), (bundle, bundle.payload["cases"]),
+    ):
+        assert cases[0]["expect"] == {"outcome": "verified"}
+        assert type(body.payload["detail"]) is type(body.detail) is str
+
+
+def test_refuses_two_keys_that_are_one_name_in_json():
+    def contract(values):
+        column = {"enum": {"type": "integer", "values": values}}
+        return {"version": 1, "tables": {"public": {"t": {"columns": {"status": column}}}}}
+
+    http = _Http(REPORTS["invalid"]["report"])
+    client = AkumaClient(http)
+    # The API refuses a repeated name, and one of the two values would go unnoticed.
+    twice = contract({1: "open", "1": "paid"})
+    target = AkumaPolicyReplayCandidate(POLICY, twice)
+    _refused("INVALID_REQUEST", client.replay_policy, "s", AkumaPolicyReplayRequest([OWN], target))
+    _refused("INVALID_REQUEST", client.evaluate_policy_replay, _bundle(reporting_contract=twice))
+    assert http.calls == []
+    client.evaluate_policy_replay(_bundle(reporting_contract=contract({1: "open", 2: "paid"})))
+    assert http.calls[0][2]["reportingContract"] == contract({"1": "open", "2": "paid"})
 
 
 def test_refuses_a_request_that_it_cannot_send():

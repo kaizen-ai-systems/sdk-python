@@ -583,6 +583,71 @@ class AkumaUnansweredQuestionsResponse:
 
 
 @dataclass
+class AkumaSuggestion:
+    """Counts tenant queries that were refused on a table or a column.
+
+    Or answers that filtered on a code column without declared meanings. `reason`,
+    `action` and `detail` are open strings: handle a value you do not know as one
+    without advice.
+    """
+
+    reason: str
+    schema: str
+    table: str
+    # Empty when the count is about the table.
+    column: str
+    events: int
+    last_seen_day: str
+    action: str
+    detail: str
+
+
+@dataclass
+class AkumaReasonTotal:
+    """Counts the refused and withheld tenant queries of one reason."""
+
+    reason: str
+    events: int
+
+
+@dataclass
+class AkumaSuggestionsResponse:
+    source_id: str
+    days: int
+    # The first UTC day that is counted.
+    since: str
+    # True under a schema_per_tenant policy, where a schema name can name a tenant.
+    # `signals` is then empty.
+    subjects_suppressed: bool
+    signals: list[AkumaSuggestion]
+    reason_totals: list[AkumaReasonTotal]
+    # True when more signals exist than the API returns.
+    truncated: bool
+
+
+@dataclass
+class AkumaInventoryTable:
+    name: str
+    columns: list[str]
+    # The schema.table under which a tenant query finds the table. None when tenant
+    # queries skip it.
+    served_as: str | None = None
+
+
+@dataclass
+class AkumaSchemaInventory:
+    """The names in the schema that tenant queries are checked against.
+
+    `schema_revision` is 0 while the source has no schema.
+    """
+
+    source_id: str
+    dialect: str
+    schema_revision: int
+    tables: list[AkumaInventoryTable]
+
+
+@dataclass
 class AkumaTenantScopeReceipt:
     """Value-free proof of tenant isolation on a completed query."""
 
@@ -1096,7 +1161,10 @@ class AkumaSourceMutationResponse:
     """Mutation response for Akuma source operations.
 
     `policy_warnings` names the tables of the source's tenant policy that an
-    uploaded schema no longer supports.
+    uploaded schema no longer supports. After an upload with a `tenant_policy` it
+    has the warnings of that policy save too. `tenant_policy_revision` is the live
+    policy revision after an upload that sent `expected_tenant_policy_revision`,
+    and 0 when the source has no policy.
     """
 
     status: str
@@ -1105,6 +1173,7 @@ class AkumaSourceMutationResponse:
     source: AkumaSource | None = None
     already_existed: bool | None = None
     policy_warnings: list[AkumaTenantPolicyWarning] | None = None
+    tenant_policy_revision: int | None = None
 
 
 AkumaSchemaResponse = AkumaSourceMutationResponse

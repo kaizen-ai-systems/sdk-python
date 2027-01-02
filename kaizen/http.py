@@ -1,13 +1,46 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
 
 from . import __version__
+from ._tenant_session import HandleSession
 from .errors import KaizenAuthError, KaizenError, KaizenRateLimitError
 
 SDK_VERSION = __version__
+
+
+def refuse_redirect(response: httpx.Response) -> None:
+    """A response hook. httpx runs it before it reads the Location header, which it
+    does even when it follows no redirect. The error holds the status and nothing else
+    of the response."""
+    if 300 <= response.status_code <= 399:
+        raise KaizenError(
+            "The API answered with a redirect, and this SDK follows none.", response.status_code
+        )
+
+
+def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise KaizenError(
+            "invalid request: two keys of one object have the same name in JSON",
+            code="INVALID_REQUEST",
+        )
+    return members
+
+
+def as_sent(payload: dict[str, Any]) -> dict[str, Any]:
+    """The request as its JSON says it. It is what is sent and what the reply is judged by:
+    the caller can change the objects that the payload came from at any time, and not this.
+
+    The keys 1 and "1" are one name in JSON. The API refuses a name that comes twice, and
+    a dict would drop one of the two values, so they are refused here.
+    """
+    sent: dict[str, Any] = json.loads(json.dumps(payload), object_pairs_hook=_members)
+    return sent
 
 
 class HttpClient:
@@ -19,19 +52,32 @@ class HttpClient:
         api_key: str = "",
         timeout: float = 30.0,
     ):
-        self.base_url = base_url
-        self.api_key = api_key
+        # The session has the key and the base URL. The requests of the tenant handles
+        # go through it, and have a connection pool of their own.
+        self.session = HandleSession(base_url, api_key, timeout)
         self.timeout = timeout
-        self._client = httpx.Client(timeout=self.timeout)
+        self._client = httpx.Client(
+            timeout=self.timeout, follow_redirects=False,
+            event_hooks={"response": [refuse_redirect]},
+        )
+
+    @property
+    def api_key(self) -> str:
+        return self.session.api_key
+
+    @property
+    def base_url(self) -> str:
+        return self.session.base_url
 
     def set_api_key(self, key: str) -> None:
-        self.api_key = key
+        self.session.reset(api_key=key)
 
     def set_base_url(self, url: str) -> None:
-        self.base_url = url
+        self.session.reset(base_url=url)
 
     def close(self) -> None:
         self._client.close()
+        self.session.close()
 
     def get(self, path: str) -> Any:
         return self._request("GET", path)

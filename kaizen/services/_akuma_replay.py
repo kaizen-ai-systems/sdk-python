@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, NamedTuple
 
 from ..errors import KaizenError
+from ..http import as_sent
 from ..models.akuma import AkumaTable
 from ..models.akuma_replay import (
     AkumaPolicyReplayBundle,
@@ -84,37 +85,53 @@ def _positive(value: object) -> bool:
 def _named(target: object) -> dict[str, Any]:
     """A target that the server has stored."""
     if isinstance(target, AkumaPolicyReplayDraft):
-        version = target.draft_version
+        draft_id, version = target.draft_id, target.draft_version
         if (
-            isinstance(target.draft_id, str)
-            and target.draft_id.strip()
+            isinstance(draft_id, str)
+            and draft_id.strip()
             and (version is None or _positive(version))
         ):
-            draft: dict[str, Any] = {"kind": "draft", "draftId": target.draft_id}
+            draft: dict[str, Any] = {"kind": "draft", "draftId": draft_id}
             return draft if version is None else {**draft, "draftVersion": version}
     elif isinstance(target, AkumaPolicyReplayRevision):
-        if _positive(target.policy_revision):
-            return {"kind": "revision", "policyRevision": target.policy_revision}
+        revision = target.policy_revision
+        if _positive(revision):
+            return {"kind": "revision", "policyRevision": revision}
     elif isinstance(target, AkumaPolicyReplayRestorePreview):
-        clear = target.clear_table_scopes
-        if _positive(target.policy_revision) and (clear is None or isinstance(clear, bool)):
-            preview = {"kind": "restore_preview", "policyRevision": target.policy_revision}
+        revision, clear = target.policy_revision, target.clear_table_scopes
+        if _positive(revision) and (clear is None or isinstance(clear, bool)):
+            preview = {"kind": "restore_preview", "policyRevision": revision}
             return preview if clear is None else {**preview, "clearTableScopes": clear}
     elif target == "live":
         return {"kind": "live"}
     raise _invalid_request()
 
 
+def _body(payload: dict[str, Any]) -> ReplayBody:
+    """Every term comes from what is sent, so no object of the caller can change one."""
+    sent = as_sent(payload)
+    cases = sent["cases"]
+    items = cases if isinstance(cases, list) else cases.get("items")  # a bundle has the list
+    return ReplayBody(
+        sent, None if items is None else len(items), "baseline" in sent, sent["detail"]
+    )
+
+
 def request_body(
     request: AkumaPolicyReplayRequest, policy_payload: Callable[[Any], dict[str, Any]]
 ) -> ReplayBody:
-    if not isinstance(request, AkumaPolicyReplayRequest) or request.baseline not in (None, "live"):
+    if not isinstance(request, AkumaPolicyReplayRequest):
         raise _invalid_request()
-    saved = isinstance(request.cases, str) and request.cases == "saved"
-    if saved and request.detail not in ("redacted", "full"):
+    # Each member is read once. The caller can change it between a check and a second read,
+    # which could then send a null that the API refuses.
+    checks, candidate = request.cases, request.target
+    baseline, detail = request.baseline, request.detail
+    if baseline not in (None, "live"):
         raise _invalid_request()
-    cases = [] if saved else _cases(request.cases, request.detail)
-    candidate = request.target
+    saved = isinstance(checks, str) and checks == "saved"
+    if saved and detail not in ("redacted", "full"):
+        raise _invalid_request()
+    cases = [] if saved else _cases(checks, detail)
     if isinstance(candidate, AkumaPolicyReplayCandidate):
         contract, none = candidate.reporting_contract, candidate.without_reporting_contract
         # Any other value that is true, such as "no", would drop the stored contract.
@@ -132,43 +149,45 @@ def request_body(
     payload: dict[str, Any] = {
         "target": target,
         "cases": {"kind": "saved"} if saved else {"kind": "inline", "items": cases},
-        "detail": request.detail,
+        "detail": detail,
     }
-    if request.baseline is not None:
-        payload["baseline"] = request.baseline
-    return ReplayBody(
-        payload, None if saved else len(cases), request.baseline is not None, request.detail
-    )
+    if baseline is not None:
+        payload["baseline"] = baseline
+    return _body(payload)
 
 
 def bundle_body(
     bundle: AkumaPolicyReplayBundle, policy_payload: Callable[[Any], dict[str, Any]]
 ) -> ReplayBody:
+    if not isinstance(bundle, AkumaPolicyReplayBundle):
+        raise _invalid_request()
+    # Each member is read once, as in request_body.
+    dialect, tables, key_evidence = bundle.dialect, bundle.tables, bundle.key_evidence
+    contract, pin, detail = bundle.reporting_contract, bundle.pin, bundle.detail
     if (
-        not isinstance(bundle, AkumaPolicyReplayBundle)
-        or not isinstance(bundle.dialect, str)
-        or not isinstance(bundle.tables, list)
-        or not all(isinstance(table, AkumaTable) for table in bundle.tables)
-        or not isinstance(bundle.reporting_contract, (dict, type(None)))
-        or not isinstance(bundle.pin, (AkumaPolicyReplayPin, type(None)))
+        not isinstance(dialect, str)
+        or not isinstance(tables, list)
+        or not all(isinstance(table, AkumaTable) for table in tables)
+        or not isinstance(contract, (dict, type(None)))
+        or not isinstance(pin, (AkumaPolicyReplayPin, type(None)))
     ):
         raise _invalid_request()
-    cases = _cases(bundle.cases, bundle.detail)
-    schema: dict[str, Any] = {"tables": [_table(table) for table in bundle.tables]}
-    if bundle.key_evidence is not None:
-        schema["keyEvidence"] = bundle.key_evidence
+    cases = _cases(bundle.cases, detail)
+    schema: dict[str, Any] = {"tables": [_table(table) for table in tables]}
+    if key_evidence is not None:
+        schema["keyEvidence"] = key_evidence
     payload: dict[str, Any] = {
-        "dialect": bundle.dialect,
+        "dialect": dialect,
         "schema": schema,
         "policy": policy_payload(bundle.policy),
         "cases": cases,
-        "detail": bundle.detail,
+        "detail": detail,
     }
-    if bundle.reporting_contract is not None:
-        payload["reportingContract"] = bundle.reporting_contract
-    if bundle.pin is not None:
-        payload["pin"] = bundle.pin.to_dict()
-    return ReplayBody(payload, len(cases), False, bundle.detail)
+    if contract is not None:
+        payload["reportingContract"] = contract
+    if pin is not None:
+        payload["pin"] = pin.to_dict()
+    return _body(payload)
 
 
 def _object(value: Any) -> dict[str, Any]:

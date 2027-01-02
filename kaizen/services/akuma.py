@@ -12,7 +12,7 @@ from urllib.parse import quote, urlencode
 
 from .._types import AkumaTruncation, QueryMode, SQLDialect
 from ..errors import KaizenError, KaizenResultTruncatedError
-from ..http import HttpClient
+from ..http import HttpClient, as_sent
 from ..models import (
     AKUMA_CODE_JOIN_FANOUT_UNPROVEN,
     AkumaActivatedTenantPolicy,
@@ -53,6 +53,7 @@ from ..models import (
     AkumaFollowUp,
     AkumaForgetMetricDefinitionResponse,
     AkumaInteractiveQueryResponse,
+    AkumaInventoryTable,
     AkumaListConfirmedDecodesResponse,
     AkumaListMetricDefinitionsResponse,
     AkumaMetric,
@@ -83,6 +84,7 @@ from ..models import (
     AkumaProvenanceWarning,
     AkumaQueryExecution,
     AkumaQueryResponse,
+    AkumaReasonTotal,
     AkumaRebound,
     AkumaReportingContract,
     AkumaReportingContractProblem,
@@ -98,6 +100,7 @@ from ..models import (
     AkumaSavedQueriesResponse,
     AkumaSavedQuery,
     AkumaSavedQueryRun,
+    AkumaSchemaInventory,
     AkumaSchemaResponse,
     AkumaSource,
     AkumaSourceMutationResponse,
@@ -109,6 +112,8 @@ from ..models import (
     AkumaSuggestConfirmedDecodesResponse,
     AkumaSuggestedInlineCandidate,
     AkumaSuggestedLookupCandidate,
+    AkumaSuggestion,
+    AkumaSuggestionsResponse,
     AkumaTable,
     AkumaTableResolution,
     AkumaTableScope,
@@ -155,6 +160,9 @@ from ._akuma_stream import (
     unique_columns,
 )
 from ._akuma_turns import is_stateless_token, parse_clarification_ref, valid_stateless_form
+
+INTERACTIVE_PATH = "/v1/akuma/queries/interactive"
+VERIFY_PATH = "/v1/akuma/queries/verify"
 
 
 class AkumaClient:
@@ -543,7 +551,7 @@ class AkumaClient:
         if follow_up is not None:
             payload["followUp"] = follow_up.to_dict()
 
-        result = self._http.post("/v1/akuma/queries/interactive", payload)
+        result = self._http.post(INTERACTIVE_PATH, payload)
         return self._parse_interactive_response(result)
 
     def verify_tenant_sql(
@@ -585,12 +593,32 @@ class AkumaClient:
             payload["execution"] = execution.to_dict()
         if rebound is not None:
             payload["rebound"] = rebound.to_dict()
-        probe = execution is not None and execution.row_probe is True
-        zoned = execution is not None and execution.session_timezone is True
-        cap = max_rows or _DEFAULT_ROW_CAP  # 0 asks for the default too
+        sent = as_sent(payload)
+        declared = sent.get("execution", {})
+        probe = declared.get("rowProbe") is True
+        zoned = declared.get("sessionTimezone") is True
+        cap = sent.get("maxRows") or _DEFAULT_ROW_CAP  # 0 asks for the default too
         if not probe:
             cap = min(cap, _DEFAULT_ROW_CAP)
-        result = self._http.post("/v1/akuma/queries/verify", payload)
+        result = self._http.post(VERIFY_PATH, sent)
+        return self._parse_verify_reply(
+            result, sent["sql"], sent["dialect"], cap=cap, probe=probe, zoned=zoned,
+            rebound="rebound" in sent,
+        )
+
+    def _parse_verify_reply(
+        self,
+        result: Any,
+        sql: str,
+        dialect: str,
+        *,
+        cap: int,
+        probe: bool = False,
+        zoned: bool = False,
+        rebound: bool = False,
+    ) -> AkumaInteractiveQueryResponse:
+        """Parse the reply to a verification, and refuse a completed one that is not for
+        a request on these terms."""
         reply = self._parse_interactive_response(result)
         # The parser has checked each member and that they match each other. What is
         # left is that they prove this SQL on the terms of this request.
@@ -599,7 +627,7 @@ class AkumaClient:
         # time zone needs the caller's word that the SQL will run in it.
         checker = None if scope is None else _TENANT_SCOPE_CHECKERS[scope.checker]
         proven: str | None = sql
-        if rebound is not None and bound is not None:
+        if rebound and bound is not None:
             # Only the number after the last LIMIT may change. Nothing may follow it.
             head, limit, count = sql.rpartition(" LIMIT ")
             replaceable = limit and re.fullmatch(r"[1-9][0-9]*", count)
@@ -613,8 +641,8 @@ class AkumaClient:
             and not checker.db_txn
             and (zoned or not checker.session_tz)
             and dialect.lower() == ("mysql" if checker.mysql else "postgres")
-            and bound.source == ("saved" if rebound is None else "injected")
-            and bound.rebound is (rebound is not None)
+            and bound.source == ("injected" if rebound else "saved")
+            and bound.rebound is rebound
             and bound.cap == cap
             and bound.probe_requested is probe
         ):
@@ -665,7 +693,7 @@ class AkumaClient:
             body["execution"] = execution.to_dict()
         result = self._http.request(
             "POST",
-            "/v1/akuma/queries/interactive",
+            INTERACTIVE_PATH,
             body,
             extra_headers={"Idempotency-Key": idempotency_key},
         )
@@ -1608,7 +1636,7 @@ class AkumaClient:
         self, source_id: str, request: AkumaTenantTokenRequest
     ) -> AkumaTenantTokenResponse:
         """Mint a bearer token for one tenant."""
-        path = _tenant_path(source_id, "tenant-tokens")
+        path = tenant_token_path(source_id)
         if not isinstance(request, AkumaTenantTokenRequest):
             raise KaizenError("tenant token request is required", code="INVALID_REQUEST")
         value, schema, ttl = request.tenant_value, request.tenant_schema, request.ttl_seconds
@@ -1623,30 +1651,10 @@ class AkumaClient:
                 and (type(export) is not int or not _DEFAULT_ROW_CAP < export <= 100000))
         ):
             raise KaizenError("invalid tenant token request", code="INVALID_REQUEST")
-        result = self._http.post(path, request.to_dict())
-        try:
-            if not isinstance(result, dict) or result.get("mode") not in (
-                "column_scope", "schema_per_tenant"
-            ):
-                raise ValueError("invalid policy mode")
-            token = _cd_text(result, "token", required=True)
-            if not token.startswith("kzt_v1."):
-                raise ValueError("invalid tenant token prefix")
-            if _member(result, "timezone") != timezone:
-                raise ValueError("the token is for another time zone")
-            if result.get("exportMaxRows") != export:
-                raise ValueError("the token has another export ceiling")
-            return AkumaTenantTokenResponse(
-                token=token,
-                expires_at=_cd_text(result, "expiresAt", required=True),
-                policy_revision=_cd_int(result, "policyRevision"),
-                mode=result["mode"],
-                source_id=_cd_text(result, "sourceId", required=True),
-                timezone=timezone,
-                export_max_rows=export,
-            )
-        except ValueError as error:
-            raise KaizenError("invalid tenant token response", code="INVALID_RESPONSE") from error
+        sent = as_sent(request.to_dict())
+        return parse_tenant_token(
+            self._http.post(path, sent), sent.get("timezone"), sent.get("exportMaxRows")
+        )
 
     def list_unanswered_questions(
         self,
@@ -1681,6 +1689,42 @@ class AkumaClient:
         except (KeyError, TypeError, ValueError) as error:
             raise KaizenError(
                 "invalid unanswered questions response", code="INVALID_RESPONSE"
+            ) from error
+
+    def list_suggestions(
+        self, source_id: str, *, days: int | None = None
+    ) -> AkumaSuggestionsResponse:
+        """List what tenant queries were refused on or filtered on, and what to do now.
+
+        `days` is how many UTC days to count, today included, from 1 to 30.
+        """
+        path = _tenant_path(source_id, "suggestions")
+        if days is not None:
+            if type(days) is not int or not 1 <= days <= 30:
+                raise KaizenError("invalid suggestions filters", code="INVALID_REQUEST")
+            path += f"?days={days}"
+        result = self._http.get(path)
+        try:
+            return _parse_tenant_suggestions(result, days)
+        except (TypeError, ValueError) as error:
+            raise KaizenError("invalid suggestions response", code="INVALID_RESPONSE") from error
+
+    def get_schema_inventory(self, source_id: str) -> AkumaSchemaInventory:
+        """Return the names of a source's stored tables and columns.
+
+        The API reads what is stored and opens no connection to the database.
+        """
+        result = self._http.get(_tenant_path(source_id, "schema-inventory"))
+        try:
+            return AkumaSchemaInventory(
+                tables=[_parse_inventory_table(t) for t in _confirmed_entries(result, "tables")],
+                source_id=_cd_text(result, "sourceId", required=True),
+                dialect=_cd_text(result, "dialect", required=True),
+                schema_revision=_cd_int(result, "schemaRevision", minimum=0),
+            )
+        except (TypeError, ValueError) as error:
+            raise KaizenError(
+                "invalid schema inventory response", code="INVALID_RESPONSE"
             ) from error
 
     def suggest_confirmed_decodes(
@@ -1803,11 +1847,24 @@ class AkumaClient:
         name: str | None = None,
         source_id: str | None = None,
         key_evidence: int | None = None,
+        expected_tenant_policy_revision: int | None = None,
+        tenant_policy: AkumaTenantPolicyInput | None = None,
     ) -> AkumaSchemaResponse:
         """Upload a schema without connecting a database.
 
         `key_evidence` is the version of the rules for `AkumaTable.unique_keys`,
         `AkumaTable.facts` and `AkumaColumnFacts.unsigned`. Set it to 1 with any of them.
+
+        `expected_tenant_policy_revision`, only with `source_id`, is the live
+        `policy_revision` you read, and 0 when the source has no policy. When another
+        one is live, the API returns HTTP 409 with the code `tenant_policy_conflict`
+        and writes nothing. Without it the upload is not guarded. `tenant_policy`, only
+        with that revision, is put in force together with this schema, in one commit.
+        It cannot have `table_scopes`. Earlier tenant tokens stop working.
+
+        An error with a status from 400 to 499 means that nothing was written. After
+        any other error the outcome is unknown: read the policy again before you repeat
+        the request.
         """
         payload: dict[str, Any] = {
             "dialect": dialect,
@@ -1821,6 +1878,10 @@ class AkumaClient:
             payload["sourceId"] = source_id
         if key_evidence is not None:
             payload["keyEvidence"] = key_evidence
+        if expected_tenant_policy_revision is not None:
+            payload["expectedTenantPolicyRevision"] = _revision(expected_tenant_policy_revision, 0)
+        if tenant_policy is not None:
+            payload["tenantPolicy"] = _tenant_policy_payload(tenant_policy)
 
         result = self._http.post("/v1/akuma/schema", payload)
         return _parse_source_mutation(result)
@@ -1894,6 +1955,7 @@ def _parse_source_mutation(result: dict[str, Any]) -> AkumaSourceMutationRespons
         warnings = (
             _parse_policy_warnings(result, "policyWarnings") if "policyWarnings" in result else None
         )
+        policy_revision = _cd_optional_int(result, "tenantPolicyRevision", minimum=0)
     except ValueError as error:
         raise KaizenError("invalid schema response", code="INVALID_RESPONSE") from error
     return AkumaSourceMutationResponse(
@@ -1903,6 +1965,7 @@ def _parse_source_mutation(result: dict[str, Any]) -> AkumaSourceMutationRespons
         source=source,
         already_existed=result.get("alreadyExisted"),
         policy_warnings=warnings,
+        tenant_policy_revision=policy_revision,
     )
 
 
@@ -2066,6 +2129,39 @@ def _tenant_path(source_id: str, resource: str) -> str:
     return f"/v1/akuma/sources/{_path_segment(source_id, 'source_id')}/{resource}"
 
 
+def tenant_token_path(source_id: str) -> str:
+    return _tenant_path(source_id, "tenant-tokens")
+
+
+def parse_tenant_token(
+    result: Any, timezone: str | None = None, export: int | None = None
+) -> AkumaTenantTokenResponse:
+    """Parse the reply to a mint, and refuse a token on other terms."""
+    try:
+        if not isinstance(result, dict) or result.get("mode") not in (
+            "column_scope", "schema_per_tenant"
+        ):
+            raise ValueError("invalid policy mode")
+        token = _cd_text(result, "token", required=True)
+        if not token.startswith("kzt_v1."):
+            raise ValueError("invalid tenant token prefix")
+        if _member(result, "timezone") != timezone:
+            raise ValueError("the token is for another time zone")
+        if _member(result, "exportMaxRows") != export:
+            raise ValueError("the token has another export ceiling")
+        return AkumaTenantTokenResponse(
+            token=token,
+            expires_at=_cd_text(result, "expiresAt", required=True),
+            policy_revision=_cd_int(result, "policyRevision"),
+            mode=result["mode"],
+            source_id=_cd_text(result, "sourceId", required=True),
+            timezone=timezone,
+            export_max_rows=export,
+        )
+    except ValueError as error:
+        raise KaizenError("invalid tenant token response", code="INVALID_RESPONSE") from error
+
+
 def _test_case_path(source_id: str, case_id: str) -> str:
     return _tenant_path(source_id, "policy-test-cases/" + _path_segment(case_id, "case_id"))
 
@@ -2211,6 +2307,57 @@ def _parse_policy_warnings(
         )
         for warning in _confirmed_entries(payload, key)
     ]
+
+
+def _parse_tenant_suggestions(result: Any, days: int | None) -> AkumaSuggestionsResponse:
+    signals = [_parse_suggestion_signal(s) for s in _confirmed_entries(result, "signals")]
+    suppressed, truncated = result.get("subjectsSuppressed"), result.get("truncated")
+    counted = _cd_int(result, "days")
+    if type(suppressed) is not bool or type(truncated) is not bool or (suppressed and signals):
+        raise ValueError("invalid flags")
+    if counted > 30 or days not in (None, counted):
+        raise ValueError("the reply is for other days")
+    return AkumaSuggestionsResponse(
+        source_id=_cd_text(result, "sourceId", required=True),
+        days=counted,
+        since=_cd_text(result, "since", required=True),
+        subjects_suppressed=suppressed,
+        signals=signals,
+        reason_totals=[
+            AkumaReasonTotal(
+                reason=_cd_text(total, "reason", required=True), events=_cd_int(total, "events")
+            )
+            for total in _confirmed_entries(result, "reasonTotals")
+        ],
+        truncated=truncated,
+    )
+
+
+def _parse_suggestion_signal(signal: dict[str, Any]) -> AkumaSuggestion:
+    column, detail = signal.get("column"), signal.get("detail")
+    if not isinstance(column, str) or not isinstance(detail, str):
+        raise ValueError("column and detail must be strings")
+    return AkumaSuggestion(
+        reason=_cd_text(signal, "reason", required=True),
+        schema=_cd_text(signal, "schema", required=True),
+        table=_cd_text(signal, "table", required=True),
+        column=column,
+        events=_cd_int(signal, "events"),
+        last_seen_day=_cd_text(signal, "lastSeenDay", required=True),
+        action=_cd_text(signal, "action", required=True),
+        detail=detail,
+    )
+
+
+def _parse_inventory_table(table: dict[str, Any]) -> AkumaInventoryTable:
+    columns = table.get("columns")
+    if not isinstance(columns, list) or not all(map(_tenant_text, columns)):
+        raise ValueError("columns must be an array of names")
+    return AkumaInventoryTable(
+        name=_cd_text(table, "name", required=True),
+        columns=columns,
+        served_as=_cd_text(table, "servedAs", required=True) if "servedAs" in table else None,
+    )
 
 
 def _parse_table_resolution(entry: dict[str, Any]) -> AkumaTableResolution:
@@ -2675,6 +2822,14 @@ def _complete_rows(result: AkumaVerifiedResult) -> list[dict[str, Any]]:
     return result.rows
 
 
+def is_one_statement(sql: str) -> bool:
+    """Whether a text is one statement, with nothing around it that a runner would strip."""
+    try:
+        return _single_statement(sql) == sql
+    except KaizenError:
+        return False
+
+
 def _single_statement(text: str) -> str:
     """Strip one terminator and refuse any other semicolon, even in a literal.
 
@@ -3085,6 +3240,12 @@ _TENANT_SCOPE_CHECKERS = {
     "sql_parser_mysql": _TenantScopeChecker(mysql=True),
     "sql_parser_mysql+row_probe": _TenantScopeChecker(mysql=True, row_probe=True),
 }
+
+
+def is_plain_checker(checker: str, mysql: bool) -> bool:
+    """Whether a checker is the one of this database, with no transaction, no time zone
+    and no probe."""
+    return _TENANT_SCOPE_CHECKERS.get(checker) == _TenantScopeChecker(mysql=mysql)
 
 
 def _valid_scope(scope: AkumaTenantScopeReceipt) -> bool:
@@ -3949,6 +4110,14 @@ class AsyncAkumaClient:
             expected_contract_revision=expected_contract_revision,
             reviewed=reviewed,
         )
+
+    async def list_suggestions(
+        self, source_id: str, *, days: int | None = None
+    ) -> AkumaSuggestionsResponse:
+        return await asyncio.to_thread(self._client.list_suggestions, source_id, days=days)
+
+    async def get_schema_inventory(self, source_id: str) -> AkumaSchemaInventory:
+        return await asyncio.to_thread(self._client.get_schema_inventory, source_id)
 
     async def get_reporting_contract(self, source_id: str) -> AkumaSourceReportingContract:
         return await asyncio.to_thread(self._client.get_reporting_contract, source_id)

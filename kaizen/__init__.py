@@ -5,7 +5,7 @@ Products: Akuma (NL→SQL) | Enzan (GPU Cost) | Sōzō (Synthetic Data)
 
 from __future__ import annotations
 
-__version__ = "0.28.0"
+__version__ = "0.30.0"
 
 from ._types import (
     AkumaTruncation,
@@ -68,6 +68,7 @@ from .models import (
     AkumaForeignKey,
     AkumaForgetMetricDefinitionResponse,
     AkumaInteractiveQueryResponse,
+    AkumaInventoryTable,
     AkumaListConfirmedDecodesResponse,
     AkumaListMetricDefinitionsResponse,
     AkumaMetric,
@@ -107,6 +108,7 @@ from .models import (
     AkumaPolicyTestExpectation,
     AkumaQueryExecution,
     AkumaQueryResponse,
+    AkumaReasonTotal,
     AkumaRebound,
     AkumaReportingContract,
     AkumaReportingContractColumn,
@@ -127,6 +129,7 @@ from .models import (
     AkumaSavedQueriesResponse,
     AkumaSavedQuery,
     AkumaSavedQueryRun,
+    AkumaSchemaInventory,
     AkumaSchemaResponse,
     AkumaScopeSummary,
     AkumaSource,
@@ -139,6 +142,8 @@ from .models import (
     AkumaSuggestConfirmedDecodesResponse,
     AkumaSuggestedInlineCandidate,
     AkumaSuggestedLookupCandidate,
+    AkumaSuggestion,
+    AkumaSuggestionsResponse,
     AkumaTable,
     AkumaTableFacts,
     AkumaTableResolution,
@@ -214,6 +219,19 @@ from .services import (
     SozoClient,
     answer_clarification,
     follow_up_from,
+)
+from .tenant import (
+    AsyncKaiAskResult,
+    AsyncKaiTenant,
+    KaiAbstained,
+    KaiAskResult,
+    KaiCompleted,
+    KaiDialect,
+    KaiGuardResult,
+    KaiNeedsClarification,
+    KaiOption,
+    KaiRejected,
+    KaiTenant,
 )
 
 _default_client = KaizenClient()
@@ -314,6 +332,8 @@ __all__ = [
     "AkumaSourceReportingContract",
     "AkumaClient",
     "AsyncAkumaClient",
+    "AsyncKaiAskResult",
+    "AsyncKaiTenant",
     "AkumaExplainResponse",
     "AkumaFollowUp",
     "AkumaForeignKey",
@@ -377,6 +397,11 @@ __all__ = [
     "AkumaTruncation",
     "AkumaUnansweredQuestion",
     "AkumaUnansweredQuestionsResponse",
+    "AkumaSuggestion",
+    "AkumaReasonTotal",
+    "AkumaSuggestionsResponse",
+    "AkumaInventoryTable",
+    "AkumaSchemaInventory",
     "AkumaVerifiedResult",
     "CorrelationType",
     "CreatableAlertType",
@@ -424,6 +449,15 @@ __all__ = [
     "EnzanSummaryTotal",
     "GroupByDimension",
     "Guardrails",
+    "KaiAbstained",
+    "KaiAskResult",
+    "KaiCompleted",
+    "KaiDialect",
+    "KaiGuardResult",
+    "KaiNeedsClarification",
+    "KaiOption",
+    "KaiRejected",
+    "KaiTenant",
     "KaizenAuthError",
     "KaizenClient",
     "KaizenError",

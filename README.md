@@ -325,6 +325,115 @@ report = akuma.replay_policy(source_id, AkumaPolicyReplayRequest("saved"))
   `delete_all_policy_test_cases` do the rest.
 - Without an enabled check the state is `empty`, not `passed`.
 
+### Ask for one tenant
+
+`client.tenant(id).ask()` runs on your server. One call mints a token for the tenant, asks the
+question, checks the proof in the reply and runs the SQL on your own database in a read-only
+transaction. It needs SDK 0.30.0, and a manual source with a `column_scope` tenant policy.
+`kai ticket` of the Kai CLI creates both from a schema dump.
+
+```python
+import os
+
+from kaizen import KaizenClient
+from psycopg_pool import ConnectionPool
+
+pool = ConnectionPool(os.environ["DATABASE_REPLICA_URL"])
+client = KaizenClient(
+    source_id=os.environ["KAIZEN_SOURCE_ID"],
+    dialect="postgres",
+    db=pool.connection,
+    timeout_ms=5000,
+    rls_setting="app.current_tenant",  # optional, when using PostgreSQL RLS
+)
+
+
+# Read session_tenant_id from the signed-in session, never from the request.
+def overdue_invoices(session_tenant_id):
+    answer = client.tenant(session_tenant_id).ask(
+        "Which of our open invoices are more than 30 days overdue?"
+        " Show id, due date, and amount ordered by due date."
+    )
+    if answer.status == "completed":
+        return {"status": answer.status, "rows": answer.rows}
+    return {"status": answer.status}
+```
+
+With asyncio, pass `async_db` and use `async_tenant`. Its methods are the same, and you await them.
+One client can have both, and they share the tokens.
+
+```python
+client = KaizenClient(source_id=source_id, dialect="postgres", async_db=asyncpg_pool.acquire)
+answer = await client.async_tenant(session_tenant_id).ask("How many orders are open?")
+```
+
+| Status | What happened |
+| --- | --- |
+| `completed` | The SQL ran. The result has `rows`, `row_count`, `row_cap`, `truncation`, `truncated`, `sql` and `scope_summary`, as described in the next section. |
+| `abstained` | Kaizen could not prove the SQL for this tenant. Nothing ran. `hint` is a sentence for a developer, not for your user. |
+| `rejected` | The API refused the question as it was sent. Nothing ran. `http_status`, `code` and `message` say why. |
+| `needs_clarification` | Kai asks which meaning you want. Nothing ran. `answer.answer(option_id)` sends the choice, as a second billed question. |
+
+`needs_clarification` needs two things: your call passes `clarifications="stateless"` to `ask`, and
+the API you call has tenant clarifications turned on. When they are not turned on, a call that
+asks for them is `rejected`.
+
+**The connection.** `db` is a function without arguments that returns a context manager. The
+context manager gives one connection that nobody else uses, and takes it back. `async_db` is the same
+with an async context manager. Pass the method of the pool and not the pool:
+
+| Driver | Argument |
+| --- | --- |
+| `psycopg` 3 | `db=pool.connection`, or `async_db=pool.connection` of an `AsyncConnectionPool` |
+| `asyncpg`, `aiomysql`, `asyncmy` | `async_db=pool.acquire` |
+| `mysql-connector-python` in pure Python | `db=lambda: contextlib.closing(pool.get_connection())` |
+| `PyMySQL`, `mysqlclient` | `db=lambda: contextlib.closing(pymysql.connect(**settings))` |
+
+For a pool without such a method, such as the one of `psycopg2`, write the function yourself:
+
+```python
+from contextlib import contextmanager
+
+
+@contextmanager
+def connection():
+    conn = pool.getconn()
+    try:
+        yield conn
+    finally:
+        pool.putconn(conn)
+```
+
+Do not pass `lambda: psycopg2.connect(...)`. Such a connection is a context manager too, but its end
+leaves the connection open.
+
+- **What is sent.** Kaizen gets the question and the tenant ID. Its model provider gets both,
+  with the name of the tenant column and the names and column types of the tables that the
+  policy covers. The rows and your database credentials stay with you.
+- **Two timeouts.** `timeout_ms` limits the statement on your database, 5,000 ms by default.
+  `timeout` limits each request to Kaizen from its start to the last byte of the reply, 30 seconds
+  by default. Here it is a number or `None`, and not an `httpx.Timeout`.
+- **Tokens** stay in the memory of the client. `token_ttl_seconds` is their lifetime, from 60 to
+  3,600 and 300 by default. `token_cache_size` is how many are kept, from 1 to
+  10,000 and 1,000 by default. A token that the API refuses is replaced once.
+- **Everything else raises.** That is a failed request, a reply without a complete proof or a
+  redirect, which is not followed (both `INVALID_RESPONSE`), and an error of your own database,
+  which is passed on unchanged.
+  `TOKEN_MINT_BUSY` means that 256 mint requests of this client are still open, and
+  `TOKEN_LIFETIME` that a token was too close to its end to be sent.
+- `set_api_key` and `set_base_url` drop every token. A call that began before them raises
+  `CLIENT_RECONFIGURED`, unless its SQL is already running. That SQL finishes.
+- **Threads, event loops and processes.** One client serves all of your threads and event loops. Its
+  requests for tenants run on an event loop of its own, in one daemon thread that the first of them
+  starts and `client.close()` ends. After a fork, the child mints its own tokens on its own
+  connections. Your database pool needs its own care there.
+
+A tenant handle does not support tokens with a time zone, so "today" is the day of your database
+session. The other rules of a source's reporting contract still apply, but its declaration
+that a column holds UTC has no effect without such a token. A `schema_per_tenant` policy,
+more than 1,000 rows, signed receipts and follow-ups are not supported either. Use the
+separate calls below for all of these.
+
 ### Run Kai behind your VPC
 
 Register a manual source with `kai schema export`, using `--dialect postgres`,
@@ -418,6 +527,40 @@ The SQL must have its own plain row limit, no surrounding space and no final
 semicolon. Do not run an `abstained` reply. Verification proves which rows a
 statement can read. It is not permission to run SQL that an end user typed. Keep
 a token with this capability on your server.
+
+`client.tenant(id).guard(sql)` makes these calls in one, with the client from "Ask for one
+tenant". **Verification is not permission to run SQL that an end user typed.** The proof is
+about which rows a statement can read, not about its cost, its timing or its errors. It is
+also no defense when your application puts a statement together wrongly inside the tenant.
+
+```python
+# account_id comes from your own session code.
+if type(account_id) is not int:
+    raise TypeError("Expected a whole number.")
+report = client.tenant(str(account_id)).guard(
+    f"SELECT o.id, o.total_cents FROM public.orders AS o WHERE o.account_id = {account_id}"
+    " ORDER BY o.id LIMIT 100"
+)
+```
+
+- Pass one complete `SELECT` that your application wrote, with a `LIMIT` of at most 1,000 as
+  its last clause. The result has the statuses of `ask` without `needs_clarification`.
+- Write the tenant's value into the SQL as a literal. There are no bind parameters. PostgreSQL
+  accepts `'v'`, a bare integer or `'v'::uuid`. MySQL and MariaDB accept a bare integer, or
+  `CAST('v' AS BINARY)` for a text or UUID column.
+- Use fixed text and values that your code controls, such as names from an allowlist, numbers
+  and dates. Keep free text out. A `;` inside the statement is refused, also in a quoted
+  string, and so is a backslash on MySQL and MariaDB.
+- `guard` sends the SQL to Kaizen and to no model. It needs the verification route, which the
+  hosted API does not have yet. A server with verification turned off gives
+  `VERIFY_NOT_ENABLED`.
+
+Each refusal below is a `KaizenRateLimitError` with the seconds to wait in `retry_after`:
+
+| HTTP | `data["code"]` | Meaning |
+| --- | --- | --- |
+| 429 | `verify_daily_limit` | The daily verification allowance of the account is used up. It resets at 00:00 UTC |
+| 429 | none | A limit per minute was reached |
 
 **Export above 1,000 rows.** Mint the token with `export_max_rows`, set `max_rows` and
 the row probe, and run the reply with `execute_verified_stream_async`. It gives the rows to your sink in batches.
@@ -887,6 +1030,9 @@ except KaizenValidationError as e:
 except KaizenError as e:
     print(f"API error: {e} (status: {e.status}, code: {e.data.get('code')})")
 ```
+
+From 0.30.0 on, a redirect is an error too: a `KaizenError` with the status, and nothing of the
+reply. The SDK follows none, so `base_url` must be the final address.
 
 ## License
 
